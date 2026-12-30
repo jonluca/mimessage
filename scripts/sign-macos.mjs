@@ -1,4 +1,4 @@
-import { signAsync } from "@electron/osx-sign";
+import { sign as signApp } from "@electron/osx-sign";
 
 export const sign = async (options) => {
   const identity = process.env.MIMESSAGE_CODESIGN_IDENTITY;
@@ -6,5 +6,5 @@ export const sign = async (options) => {
     throw new Error("MIMESSAGE_CODESIGN_IDENTITY must be a 40-character signing certificate fingerprint.");
   }
 
-  await signAsync({ ...options, identity });
+  await signApp({ ...options, identity });
 };

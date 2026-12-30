@@ -250,6 +250,14 @@ const run = async () => {
       "merged exports preserve multiple distinct attachments",
     );
     assert.ok(Buffer.isBuffer(mergedExport[1].attributedBody), "exports retain original message blobs");
+    assert.equal(mergedExport[1].payload_data?.length, 1_048_576, "raw exports retain non-link payloads");
+    const plainExport = await database.getMessagesForChatId([1, 2], false);
+    assert.deepEqual(
+      plainExport.map((row) => row.text),
+      mergedExport.map((row) => row.text),
+    );
+    assert.deepEqual(plainExport.at(-1)?.link_metadata, mergedExport.at(-1)?.link_metadata);
+    assert.ok(plainExport.every((row) => !("attributedBody" in row || "payload_data" in row)));
 
     const staleDates = await database.getMessagesPage(4, { position: "oldest", limit: 1 });
     assert.equal(staleDates.messages[0].message_id, 1000, "an inconsistent join date cannot reorder the transcript");
@@ -373,6 +381,12 @@ const run = async () => {
     );
     assert.equal("attributedBody" in literal[0], false);
     assert.equal("payload_data" in literal[0], false);
+    const mergedHits = await database.searchMessagesForChatId([1, 2], "a", false, 3);
+    assert.deepEqual(
+      mergedHits.map((message) => message.message_id),
+      [3, 4, 5],
+      "a shared message must not displace another hit before the limit",
+    );
 
     const regex = await database.searchMessagesForChatId(1, "^(alpha|beta)", true, 10);
     assert.deepEqual(
@@ -380,6 +394,12 @@ const run = async () => {
       [2, 3],
     );
     await assert.rejects(database.searchMessagesForChatId(1, "[", true, 10), /Invalid regular expression/);
+
+    await database.terminate();
+    await database.initialize();
+    const reopened = await database.getMessagesPage(4, { position: "oldest", limit: 1 });
+    assert.equal(reopened.messages[0].message_id, 1000, "persisted join-date exceptions survive a restart");
+    assert.deepEqual((await database.getMessagesPage(1)).messages[2].tapbacks, globalResults[1].tapbacks);
   } finally {
     await database.terminate();
     await fs.rm(directory, { recursive: true, force: true });

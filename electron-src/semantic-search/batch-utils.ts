@@ -67,6 +67,7 @@ export async function saveEmbeddingBatches(openai: OpenAI, chunks: PendingEmbedd
       }
       return { input: input[index], values: embedding };
     });
-    await dbWorker.embeddingsWorker.insertEmbeddings(vectors, OPENAI_EMBEDDING_MODEL);
+    const store = await dbWorker.getEmbeddingsWorker();
+    await store.insertEmbeddings(vectors, OPENAI_EMBEDDING_MODEL);
   }
 }

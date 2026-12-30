@@ -13,7 +13,9 @@ export const electronConfig = (dev: boolean): BuildOptions => ({
   bundle: true,
   outbase: "electron-src",
   outdir: electronOutputDirectory,
-  external: ["electron", "next", "better-sqlite3", "electron-mac-contacts"],
+  // CommonJS bundling would inline the tokenizer vocabulary into both
+  // launch bundles even though it is imported dynamically.
+  external: ["electron", "next", "better-sqlite3", "electron-mac-contacts", "gpt4-tokenizer"],
   minify: !dev,
   define: { "process.env.NODE_ENV": JSON.stringify(dev ? "development" : "production") },
   sourcemap: dev ? "inline" : "external",

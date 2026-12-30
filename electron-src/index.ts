@@ -143,7 +143,7 @@ if (!amMainInstance) {
       },
     },
   ]);
-  const appReady = app.whenReady().then(async () => {
+  const rendererReady = app.whenReady().then(async () => {
     if (isDev && !process.argv.includes("--noDevExtensions")) {
       await installExtensions();
     }
@@ -152,7 +152,10 @@ if (!amMainInstance) {
       app.setName("MiMessage Dev");
     }
     await setupRouteHandlers();
-    await dbWorker.startWorker();
+  });
+  // Loading the worker's modules needs no window or database access.
+  // Overlap it with Chromium startup, then register IPC before opening the UI.
+  const appReady = Promise.all([rendererReady, dbWorker.startWorker()]).then(() => {
     syncNativeThemeWithSystem();
     if (process.platform === "darwin") {
       systemPreferences.subscribeNotification("AppleInterfaceThemeChangedNotification", syncNativeThemeWithSystem);

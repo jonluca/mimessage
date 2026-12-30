@@ -1,5 +1,4 @@
 import { dialog } from "electron";
-import { installExtension, REACT_DEVELOPER_TOOLS } from "electron-extension-installer";
 import logger from "./logger";
 
 export function showErrorAlert(title: string, body: string) {
@@ -7,7 +6,14 @@ export function showErrorAlert(title: string, body: string) {
   dialog.showErrorBox(title, body);
 }
 
-export const installExtensions = () =>
-  installExtension(REACT_DEVELOPER_TOOLS, { loadExtensionOptions: { allowFileAccess: true } }).catch((error) =>
-    logger.warn(`React DevTools installation failed: ${String(error)}`),
-  );
+export const installExtensions = async () => {
+  // esbuild removes the development-only installer from production builds.
+  if (process.env.NODE_ENV === "development") {
+    try {
+      const { installExtension, REACT_DEVELOPER_TOOLS } = await import("electron-extension-installer");
+      await installExtension(REACT_DEVELOPER_TOOLS, { loadExtensionOptions: { allowFileAccess: true } });
+    } catch (error) {
+      logger.warn(`React DevTools installation failed: ${String(error)}`);
+    }
+  }
+};

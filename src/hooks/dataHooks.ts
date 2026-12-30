@@ -22,6 +22,9 @@ import { mergeMessagePages, type TranscriptItem } from "../utils/message-paginat
 const { ipcRenderer } = global;
 const EMPTY_AI_MESSAGES: AiMessage[] = [];
 const EMPTY_RESULTS: ChatListAggregate = [];
+// A paused keystroke can produce 1,000 hydrated messages. Keep recent
+// literal searches for backspacing without retaining each prefix for minutes.
+const LITERAL_SEARCH_CACHE_MS = 30_000;
 
 const phoneAliases = (value: string) => {
   const number = parsePhoneNumber(value);
@@ -161,6 +164,9 @@ export const useLocalMessagesForChatId = (id: number | null, origin: MessageHist
   >({
     queryKey: ["getMessagesPage", chatIds, origin],
     queryFn: ({ pageParam }) => ipcRenderer.invoke("getMessagesPage", chatIds, pageParam),
+    // Infinite queries retain existing page objects. Deep-comparing shifted
+    // array positions on prepend would recopy every message we've scrolled past.
+    structuralSharing: false,
     initialPageParam: typeof origin === "number" ? { anchorMessageId: origin } : { position: origin ?? "latest" },
     getPreviousPageParam: ({ olderCursor }) => (olderCursor ? { cursor: olderCursor, direction: "older" } : undefined),
     getNextPageParam: ({ newerCursor }) => (newerCursor ? { cursor: newerCursor, direction: "newer" } : undefined),
@@ -181,6 +187,7 @@ export const useMessagesForChatId = (id: number | null, origin: MessageHistoryOr
     queryKey: ["searchMessagesForChatId", chatIds, normalizedFilter, regexSearch],
     queryFn: () => ipcRenderer.invoke("searchMessagesForChatId", chatIds, normalizedFilter, regexSearch, 1_000),
     enabled: id !== null && Boolean(normalizedFilter),
+    gcTime: LITERAL_SEARCH_CACHE_MS,
     retry: false,
   });
   const pages = history.data?.pages;
@@ -231,6 +238,7 @@ export const useGlobalSearch = (query: string, semantic: boolean) => {
         ? ipcRenderer.invoke("globalSearch", query, [], [], null, null, key, true)
         : ipcRenderer.invoke("globalSearch", query),
     enabled: Boolean(query && (!semantic || key)),
+    gcTime: semantic ? undefined : LITERAL_SEARCH_CACHE_MS,
     retry: false,
   });
 };

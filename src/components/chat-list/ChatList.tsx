@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useDeferredValue, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useChatList } from "../../hooks/dataHooks";
 import type { Chat, ConversationListFilter } from "../../interfaces";
@@ -13,6 +13,7 @@ import { SidebarSearchResults } from "../global-search/GlobalSearch";
 import { SystemSymbol } from "../SystemSymbol";
 import { MessageAvatar } from "../message/Avatar";
 
+const CONVERSATION_LIMIT = 4;
 const CHAT_SEARCH_OPTIONS = {
   keys: [
     "display_name",
@@ -114,10 +115,35 @@ const deduplicateChats = (chats: Chat[]) => {
 
 const normalizeConversationIdentifier = (identifier: string) => identifier.trim().toLocaleLowerCase();
 
-const chatMatchesPinnedIdentifier = (chat: Chat, normalizedIdentifier: string) =>
-  [chat.chat_identifier, chat.chat_guid, ...chat.handles.map((handle) => handle.id)]
-    .filter((identifier): identifier is string => typeof identifier === "string")
-    .some((identifier) => normalizeConversationIdentifier(identifier) === normalizedIdentifier);
+function findPinnedChats(chats: Chat[], identifiers: string[]) {
+  if (!identifiers.length) {
+    return [];
+  }
+  const normalized = identifiers.map(normalizeConversationIdentifier);
+  const candidates = new Map(normalized.map((key) => [key, [] as Chat[]]));
+  // Traverse the list once, preserving recency for repeated identifiers
+  // (for example, when a participant is also in a group chat).
+  for (const chat of chats) {
+    const add = (value: string | null) => {
+      if (value) {
+        candidates.get(normalizeConversationIdentifier(value))?.push(chat);
+      }
+    };
+    add(chat.chat_identifier);
+    add(chat.chat_guid);
+    for (const handle of chat.handles) {
+      add(handle.id);
+    }
+  }
+  const seen = new Set<Chat>();
+  for (const key of normalized) {
+    const chat = candidates.get(key)?.find((candidate) => !seen.has(candidate));
+    if (chat) {
+      seen.add(chat);
+    }
+  }
+  return [...seen];
+}
 
 export const ChatList = React.memo(function ChatList() {
   const data = useChatList();
@@ -132,12 +158,24 @@ export const ChatList = React.memo(function ChatList() {
     queryFn: () => global.ipcRenderer.invoke("getPinnedConversationIdentifiers"),
   });
   const searching = Boolean(search && !isInWrapped);
-  const fuse = useMemo(() => (searching && data ? new Fuse<Chat>(data, CHAT_SEARCH_OPTIONS) : null), [data, searching]);
   const allChats = useMemo(() => deduplicateChats(data), [data]);
   const hasUnread = useMemo(() => allChats.some(isChatUnread), [allChats]);
+  const searchConversations = useMemo(() => {
+    // Build on first use and keep the index across successive searches.
+    let fuse: Fuse<Chat> | undefined;
+    // Allow enough extra hits for every duplicate, so aliases cannot crowd
+    // out distinct conversations from the four visible suggestions.
+    const limit = CONVERSATION_LIMIT + data.length - allChats.length;
+    return (query: string) => {
+      fuse ??= new Fuse(data, CHAT_SEARCH_OPTIONS);
+      const hits = fuse.search(query, { limit });
+      return deduplicateChats(hits.map((hit) => hit.item)).slice(0, CONVERSATION_LIMIT);
+    };
+  }, [data, allChats.length]);
+  const deferredSearch = useDeferredValue(search);
   const matchingConversations = useMemo(
-    () => (search && fuse ? deduplicateChats(fuse.search(search).map((result) => result.item)) : []),
-    [fuse, search],
+    () => (deferredSearch ? searchConversations(deferredSearch) : []),
+    [searchConversations, deferredSearch],
   );
   const filteredChats = useMemo(() => {
     if (conversationFilter === "unread") {
@@ -154,24 +192,7 @@ export const ChatList = React.memo(function ChatList() {
     }
     return allChats;
   }, [allChats, conversationFilter]);
-  const pinnedChats = useMemo(() => {
-    const seen = new Set<number>();
-    return (pinnedIdentifiers || [])
-      .map((identifier) => {
-        const normalizedIdentifier = normalizeConversationIdentifier(identifier);
-        const chat = allChats.find(
-          (chat) =>
-            chat.chat_id !== null && !seen.has(chat.chat_id) && chatMatchesPinnedIdentifier(chat, normalizedIdentifier),
-        );
-        if (chat?.chat_id !== null && chat?.chat_id !== undefined) {
-          seen.add(chat.chat_id);
-        }
-        return chat;
-      })
-      .filter((chat): chat is Chat => {
-        return Boolean(chat && chat.chat_id !== null);
-      });
-  }, [allChats, pinnedIdentifiers]);
+  const pinnedChats = useMemo(() => findPinnedChats(allChats, pinnedIdentifiers ?? []), [allChats, pinnedIdentifiers]);
   const pinnedChatIds = useMemo(
     () => new Set(pinnedChats.flatMap((chat) => (chat.chat_id === null ? [] : [chat.chat_id]))),
     [pinnedChats],
@@ -260,7 +281,7 @@ export const ChatList = React.memo(function ChatList() {
         </nav>
         {searching ? (
           <div style={{ position: "absolute", inset: 0, display: "flex" }}>
-            <SidebarSearchResults conversations={matchingConversations} />
+            <SidebarSearchResults conversations={deferredSearch === search ? matchingConversations : []} />
           </div>
         ) : null}
       </div>

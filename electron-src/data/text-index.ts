@@ -1,5 +1,6 @@
 import type { Database } from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
+import { setImmediate as yieldToQueries } from "node:timers/promises";
 import logger from "../utils/logger";
 import { getTextFromBuffer, stripMessagePlaceholders } from "../utils/buffer";
 import { containsPattern, NULL_MESSAGE_DATE_SQL, yearRange } from "./message-utils";
@@ -7,6 +8,7 @@ import { searchRegexRowsInWorker } from "./regex-worker-search";
 
 const INDEX_SCHEMA_VERSION = 3;
 const DEFAULT_CHUNK_SIZE = 1_000;
+const VALIDATION_CHUNK_SIZE = 8_192;
 const MAX_BUILD_ATTEMPTS = 3;
 const MAX_CONCURRENT_REGEX_SEARCHES = 2;
 const BUILD_RETRY_DELAY_MS = 500;
@@ -25,13 +27,6 @@ interface IndexState {
 interface SourceStats {
   max_rowid: number;
   message_count: number;
-}
-
-interface SourceMessage {
-  rowId: number;
-  guid: string | null;
-  text: string | null;
-  attributedBody: Buffer | null;
 }
 
 export interface MessageTextRecord {
@@ -66,6 +61,8 @@ class TextIndexBuildCancelledError extends Error {}
 const placeholders = (values: unknown[]) => values.map(() => "?").join(", ");
 export const dropIndexTables = (database: Database) => {
   database.exec(`
+    DROP INDEX IF EXISTS mimessage_tapback_target;
+    DROP TABLE IF EXISTS mimessage_stale_chat_dates;
     DROP TABLE IF EXISTS message_fts;
     DROP TABLE IF EXISTS mimessage_text_projection;
     DROP TABLE IF EXISTS mimessage_text_index_state;
@@ -231,24 +228,59 @@ export class MessageTextIndex {
       .all(query, ...filter.parameters, limit);
   };
 
-  searchSubstring = async (query: string, filters: TextSearchFilters, limit: number): Promise<string[]> => {
+  // Check literal text before touching blob-heavy message rows. For a
+  // single verified chat, scan its date index newest first so a full page
+  // of common matches can stop without sorting the entire conversation.
+  private projectionSearch(filters: TextSearchFilters, byChatDate: boolean, regex: boolean) {
+    const { chatIds = [], ...otherFilters } = filters;
+    const scoped = chatIds.length > 0;
+    const filter = this.getFilterSql(otherFilters);
+    const from = scoped
+      ? `chat_message_join AS j
+         CROSS JOIN mimessage_text_projection AS p ON p.message_rowid = j.message_id`
+      : "mimessage_text_projection AS p";
+    const order =
+      byChatDate && chatIds.length === 1
+        ? "j.message_date DESC, j.message_id DESC"
+        : `COALESCE(m.date, ${NULL_MESSAGE_DATE_SQL}) DESC, m.ROWID DESC`;
+    // A message may belong to several aliases. Deduplicate by ROWID before
+    // applying either the SQL limit or the regex worker's match limit.
+    const select = `SELECT ${scoped ? "DISTINCT" : ""} p.message_guid AS messageGuid, p.message_rowid, ${regex ? "p.text" : "m.date"}
+      FROM ${from}
+      CROSS JOIN message AS m ON m.ROWID = p.message_rowid
+      WHERE ${regex ? "" : "p.text LIKE ? ESCAPE '\\' AND "}${ELIGIBLE_MESSAGE_SQL}
+      ${scoped ? `AND j.chat_id IN (${placeholders(chatIds)})` : ""}${filter.sql}`;
+    return { select, order, parameters: [...chatIds, ...filter.parameters] };
+  }
+
+  searchSubstring = async (
+    query: string,
+    filters: TextSearchFilters,
+    limit: number,
+    byChatDate = false,
+  ): Promise<string[]> => {
     await this.start();
     if (!query || limit <= 0) {
       return [];
     }
-
-    const filter = this.getFilterSql(filters);
+    const { select, order, parameters } = this.projectionSearch(filters, byChatDate, false);
+    const args = [containsPattern(query), ...parameters];
+    if (byChatDate) {
+      // Sparse matches are faster in message-ID order (adjacent projection
+      // pages). Only fall back to newest-first seeks when results overflow.
+      const hits = this.database
+        .prepare<(string | number)[], string>(`WITH hits AS MATERIALIZED (${select} LIMIT ?)
+          SELECT messageGuid FROM hits ORDER BY date DESC, message_rowid DESC`)
+        .pluck()
+        .all(...args, limit + 1);
+      if (hits.length <= limit) {
+        return hits;
+      }
+    }
     return this.database
-      .prepare<(string | number)[], string>(
-        `SELECT p.message_guid
-         FROM mimessage_text_projection AS p
-         JOIN message AS m ON m.ROWID = p.message_rowid
-         WHERE p.text LIKE ? ESCAPE '\\' AND ${ELIGIBLE_MESSAGE_SQL}${filter.sql}
-         ORDER BY COALESCE(m.date, ${NULL_MESSAGE_DATE_SQL}) DESC, m.ROWID DESC
-         LIMIT ?`,
-      )
+      .prepare<(string | number)[], string>(`${select} ORDER BY ${order} LIMIT ?`)
       .pluck()
-      .all(containsPattern(query), ...filter.parameters, limit);
+      .all(...args, limit);
   };
 
   searchFilenames = async (query: string, filters: TextSearchFilters, limit: number): Promise<string[]> => {
@@ -270,22 +302,21 @@ export class MessageTextIndex {
       .all(containsPattern(query), ...filter.parameters, limit);
   };
 
-  searchRegex = async (query: string, filters: TextSearchFilters, limit: number): Promise<string[]> => {
+  searchRegex = async (
+    query: string,
+    filters: TextSearchFilters,
+    limit: number,
+    byChatDate = false,
+  ): Promise<string[]> => {
     if (!query || limit <= 0) {
       return [];
     }
 
     await this.start();
-    const filter = this.getFilterSql(filters);
+    const { select, order, parameters } = this.projectionSearch(filters, byChatDate, true);
     const rows = this.database
-      .prepare(
-        `SELECT p.message_guid AS messageGuid, p.text
-         FROM mimessage_text_projection AS p
-         JOIN message AS m ON m.ROWID = p.message_rowid
-         WHERE ${ELIGIBLE_MESSAGE_SQL}${filter.sql}
-         ORDER BY COALESCE(m.date, ${NULL_MESSAGE_DATE_SQL}) DESC, m.ROWID DESC`,
-      )
-      .iterate(...filter.parameters) as IterableIterator<MessageTextRecord>;
+      .prepare<number[], MessageTextRecord>(`${select} ORDER BY ${order}`)
+      .iterate(...parameters);
     while (this.regexSearchControllers.size >= MAX_CONCURRENT_REGEX_SEARCHES) {
       const oldestController = this.regexSearchControllers.values().next().value;
       if (!oldestController) {
@@ -330,7 +361,14 @@ export class MessageTextIndex {
   };
 
   private build = async () => {
-    const state = this.initializeState();
+    const sourceStats = this.database
+      .prepare(
+        `SELECT (SELECT COALESCE(MAX(ROWID), 0) FROM message) AS max_rowid,
+                (SELECT COUNT(*) FROM message) AS message_count`,
+      )
+      .get() as SourceStats;
+    const previous = this.reusableState(sourceStats);
+    const state = previous && (await this.validateProjection(previous)) ? previous : this.resetIndex(sourceStats);
     if (state.complete) {
       logger.info(`Message text index is ready through ROWID ${state.last_rowid}`);
       return;
@@ -339,47 +377,45 @@ export class MessageTextIndex {
     logger.info(
       `Building message text index from ROWID ${state.last_rowid + 1} through ${state.source_max_rowid} in ${this.chunkSize}-row chunks`,
     );
-    const selectBatch = this.database.prepare(
-      `SELECT ROWID AS rowId, guid, text, attributedBody
-       FROM message
-       WHERE ROWID > ? AND ROWID <= ?
-       ORDER BY ROWID
-       LIMIT ?`,
+    // Only cross the native boundary with a blob when plain text is absent.
+    // Materializing one batch also prevents SQLite from decoding a body twice
+    // when it is used both in the SELECT and the nonempty-text predicate.
+    const db = this.database;
+    db.function("mimessage_plain_text", { directOnly: true }, (text: string | null) =>
+      text ? stripMessagePlaceholders(text).trim() || null : null,
     );
-    // A partially built v2 projection still has a required hash column.
-    // Finish it in place without invalidating the snapshot or its embeddings.
+    db.function("mimessage_body_text", { directOnly: true }, (body: Buffer | null) =>
+      body ? getTextFromBuffer(body) : null,
+    );
     const legacy = state.schema_version === 2;
-    const insertProjection = this.database.prepare(
-      legacy
-        ? "INSERT INTO mimessage_text_projection(message_rowid, message_guid, text, text_hash) VALUES (?, ?, ?, ?)"
-        : "INSERT INTO mimessage_text_projection(message_rowid, message_guid, text) VALUES (?, ?, ?)",
-    );
-    const insertFts = this.database.prepare("INSERT INTO message_fts(rowid, text, message_id) VALUES (?, ?, ?)");
-    const updateProgress = this.database.prepare(
-      `UPDATE mimessage_text_index_state
-       SET last_rowid = ?, projected_message_count = ?
-       WHERE singleton = 1`,
-    );
-    const commitBatch = this.database.transaction((rows: SourceMessage[], projectedCount: number) => {
-      for (const { rowId, guid, text, attributedBody } of rows) {
-        if (!guid) {
-          continue;
-        }
-        const value =
-          (text && stripMessagePlaceholders(text).trim()) || (attributedBody && getTextFromBuffer(attributedBody));
-        if (!value) {
-          continue;
-        }
-        if (legacy) {
-          insertProjection.run(rowId, guid, value, createHash("sha256").update(value).digest("hex"));
-        } else {
-          insertProjection.run(rowId, guid, value);
-        }
-        insertFts.run(rowId, value, guid);
-        projectedCount++;
-      }
-      updateProgress.run(rows[rows.length - 1].rowId, projectedCount);
-      return projectedCount;
+    if (legacy) {
+      // Finish partially built v2 snapshots without invalidating their embeddings.
+      db.function("mimessage_text_hash", { directOnly: true }, (text: string) =>
+        createHash("sha256").update(text).digest("hex"),
+      );
+    }
+    const selectBatch = db.prepare<[number, number, number], { last: number; count: number }>(`
+      SELECT max(id) AS last, count(*) AS count FROM (
+        SELECT ROWID AS id FROM message WHERE ROWID > ? AND ROWID <= ? ORDER BY ROWID LIMIT ?
+      )`);
+    const insertProjection = db.prepare(`
+      WITH batch AS MATERIALIZED (
+        SELECT ROWID AS id, guid, COALESCE(mimessage_plain_text(text), mimessage_body_text(attributedBody)) AS value
+        FROM message WHERE ROWID > ? AND ROWID <= ? AND guid IS NOT NULL AND guid <> ''
+      )
+      INSERT INTO mimessage_text_projection(message_rowid, message_guid, text${legacy ? ", text_hash" : ""})
+      SELECT id, guid, value${legacy ? ", mimessage_text_hash(value)" : ""} FROM batch WHERE value IS NOT NULL`);
+    const insertFts = db.prepare(`
+      INSERT INTO message_fts(rowid, text, message_id)
+      SELECT message_rowid, text, message_guid FROM mimessage_text_projection
+      WHERE message_rowid > ? AND message_rowid <= ?`);
+    const updateProgress = db.prepare(`
+      UPDATE mimessage_text_index_state SET last_rowid = ?, projected_message_count = ? WHERE singleton = 1`);
+    const commitBatch = db.transaction((after: number, last: number, projectedCount: number) => {
+      const count = projectedCount + insertProjection.run(after, last).changes;
+      insertFts.run(after, last);
+      updateProgress.run(last, count);
+      return count;
     });
 
     let lastRowId = state.last_rowid;
@@ -388,18 +424,18 @@ export class MessageTextIndex {
     const startedAt = performance.now();
     while (lastRowId < state.source_max_rowid) {
       this.throwIfCancelled();
-      const rows = selectBatch.all(lastRowId, state.source_max_rowid, this.chunkSize) as SourceMessage[];
-      if (!rows.length) {
+      const batch = selectBatch.get(lastRowId, state.source_max_rowid, this.chunkSize)!;
+      if (!batch.count) {
         break;
       }
 
-      projectedMessageCount = commitBatch(rows, projectedMessageCount);
-      lastRowId = rows[rows.length - 1].rowId;
-      rowsProcessed += rows.length;
+      projectedMessageCount = commitBatch(lastRowId, batch.last, projectedMessageCount);
+      lastRowId = batch.last;
+      rowsProcessed += batch.count;
       if (rowsProcessed % 25_000 < this.chunkSize) {
         logger.info(`Message text index processed ${rowsProcessed} rows this run (through ROWID ${lastRowId})`);
       }
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await yieldToQueries();
     }
 
     this.throwIfCancelled();
@@ -409,12 +445,7 @@ export class MessageTextIndex {
     logger.info(`Message text index completed ${rowsProcessed} rows in ${Math.round(performance.now() - startedAt)}ms`);
   };
 
-  private initializeState = (): IndexState => {
-    const sourceStats = this.database
-      .prepare(
-        "SELECT (SELECT COALESCE(MAX(ROWID), 0) FROM message) AS max_rowid, COUNT(*) AS message_count FROM message",
-      )
-      .get() as SourceStats;
+  private reusableState(sourceStats: SourceStats): IndexState | undefined {
     const hasCurrentStateSchema = this.tableHasColumns("mimessage_text_index_state", [
       "singleton",
       "schema_version",
@@ -432,7 +463,7 @@ export class MessageTextIndex {
     ]);
     const hasCurrentFtsSchema = this.tableHasColumns("message_fts", ["text", "message_id"]);
     if (!hasCurrentStateSchema || !hasCurrentProjectionSchema || !hasCurrentFtsSchema) {
-      return this.resetIndex(sourceStats);
+      return undefined;
     }
 
     const state = this.readState();
@@ -447,27 +478,46 @@ export class MessageTextIndex {
       state.last_rowid > sourceStats.max_rowid ||
       (state.complete && state.last_rowid !== sourceStats.max_rowid)
     ) {
-      return this.resetIndex(sourceStats);
+      return undefined;
     }
 
-    // Scan FTS once, using integer primary key lookups on the projection.
-    // Equal totals alone would miss a dropped row replaced by an unrelated one.
-    const counts = this.database
-      .prepare<[], { projected: number; indexed: number; matched: number; last: number }>(`
-      SELECT (SELECT COUNT(*) FROM mimessage_text_projection) AS projected,
-             (SELECT COALESCE(MAX(message_rowid), 0) FROM mimessage_text_projection) AS last,
-             COUNT(*) AS indexed, COUNT(p.message_rowid) AS matched
-      FROM message_fts AS f
-      LEFT JOIN mimessage_text_projection AS p ON p.message_rowid = f.rowid
-    `)
-      .get()!;
-    return counts.projected === state.projected_message_count &&
-      counts.indexed === counts.projected &&
-      counts.matched === counts.projected &&
-      counts.last <= state.last_rowid
-      ? state
-      : this.resetIndex(sourceStats);
-  };
+    return state;
+  }
+
+  private async validateProjection(state: IndexState) {
+    // Keep chat previews and scrolling responsive while verifying a large
+    // snapshot. Search still waits for every row, including sparse ROWIDs.
+    const db = this.database;
+    interface ValidationBatch {
+      indexed: number;
+      matched: number;
+      last: number | null;
+    }
+    const next = db.prepare<[number | bigint, number], ValidationBatch>(`
+      SELECT count(*) AS indexed, count(p.message_rowid) AS matched, max(f.id) AS last
+      FROM (SELECT rowid AS id FROM message_fts WHERE rowid >= ? ORDER BY rowid LIMIT ?) AS f
+      LEFT JOIN mimessage_text_projection AS p ON p.message_rowid = f.id`);
+    let start: number | bigint = BigInt(NULL_MESSAGE_DATE_SQL);
+    let total = 0;
+    for (;;) {
+      await yieldToQueries();
+      this.throwIfCancelled();
+      const batch: ValidationBatch = next.get(start, VALIDATION_CHUNK_SIZE)!;
+      total += batch.indexed;
+      if (
+        batch.indexed !== batch.matched ||
+        (batch.last !== null && batch.last > state.last_rowid) ||
+        total > state.projected_message_count
+      ) {
+        return false;
+      }
+      if (batch.last === null || batch.indexed < VALIDATION_CHUNK_SIZE) {
+        const projected = db.prepare("SELECT COUNT(*) FROM mimessage_text_projection").pluck().get();
+        return total === projected && total === state.projected_message_count;
+      }
+      start = batch.last + 1;
+    }
+  }
 
   private resetIndex = (sourceStats: SourceStats): IndexState => {
     return this.database.transaction(() => {

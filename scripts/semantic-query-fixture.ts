@@ -46,7 +46,7 @@ const run = async () => {
                 export const calls = [];
                 export const saved = [];
                 const cache = new Map();
-                export default { embeddingsWorker: {
+                export default { getEmbeddingsWorker: async () => ({
                   insertEmbeddings: async (entries) => saved.push(entries),
                   getQueryEmbedding: async (query) => {
                     calls.push("getQueryEmbedding");
@@ -61,7 +61,7 @@ const run = async () => {
                     calls.push("calculateSimilarity");
                     return options.allowedTexts ?? ["unfiltered match"];
                   },
-                }};
+                })};
               `,
             }));
             builder.onLoad({ filter: /electron-src\/ipc\/ipc\.ts$/ }, () => ({

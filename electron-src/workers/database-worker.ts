@@ -7,7 +7,6 @@ import { copyDbAtPath, localDbExists } from "../data/db-file-utils";
 import isDev from "electron-is-dev";
 import logger from "../utils/logger";
 import type { EmbeddingsDatabase } from "../data/embeddings-database";
-import embeddingsDb from "../data/embeddings-database";
 import { appMessagesDbCopy, messagesDb } from "../utils/constants";
 
 const DATABASE_IPC_METHODS = [
@@ -22,7 +21,7 @@ const DATABASE_IPC_METHODS = [
 
 class DbWorker {
   worker!: ModuleThread<SQLDatabase>;
-  embeddingsWorker!: ModuleThread<EmbeddingsDatabase>;
+  private embeddingsWorker?: Promise<ModuleThread<EmbeddingsDatabase>>;
   private readonly usesThreadWorkers = !isDev || !!process.env.DEV_WORKERS;
   private copyPromise?: Promise<void>;
   private copySource?: string;
@@ -30,23 +29,32 @@ class DbWorker {
   private spawnDatabaseWorker = () => spawn<SQLDatabase>(new Worker("workers/worker.js", { asar: true }));
 
   startWorker = async () => {
-    if (!this.usesThreadWorkers) {
-      this.worker = db;
-      this.embeddingsWorker = embeddingsDb;
-      return;
-    }
-    [this.worker, this.embeddingsWorker] = await Promise.all([
-      this.spawnDatabaseWorker(),
-      spawn<EmbeddingsDatabase>(new Worker("workers/embeddings-worker.js", { asar: true })),
-    ]);
+    this.worker = this.usesThreadWorkers ? await this.spawnDatabaseWorker() : db;
   };
+
+  getEmbeddingsWorker = () => {
+    // Ordinary browsing and text searches never use the vector database.
+    // Share an in-flight start, and allow a retry if spawning fails.
+    return (this.embeddingsWorker ??= this.startEmbeddingsWorker().catch((error) => {
+      this.embeddingsWorker = undefined;
+      throw error;
+    }));
+  };
+
+  private async startEmbeddingsWorker(): Promise<ModuleThread<EmbeddingsDatabase>> {
+    if (!this.usesThreadWorkers) {
+      return (await import("../data/embeddings-database")).default;
+    }
+    return spawn<EmbeddingsDatabase>(new Worker("workers/embeddings-worker.js", { asar: true }));
+  }
 
   stopWorker = async () => {
     await this.copyPromise?.catch(() => undefined);
-    await Promise.allSettled([this.stop(this.worker), this.stop(this.embeddingsWorker)]);
+    await Promise.allSettled([this.stop(this.worker), this.embeddingsWorker?.then((worker) => this.stop(worker))]);
+    this.embeddingsWorker = undefined;
   };
 
-  private async stop(worker: typeof this.worker | typeof this.embeddingsWorker) {
+  private async stop(worker: typeof this.worker | ModuleThread<EmbeddingsDatabase>) {
     if (!worker) {
       return;
     }

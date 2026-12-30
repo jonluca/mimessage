@@ -16,7 +16,12 @@ const FIRST_MESSAGE_DATE = (new Date(2023, 0, 1).getTime() - APPLE_EPOCH_MS) * 1
 const run = async () => {
   const fixture = new SqliteDb(":memory:");
   const capturedQueries: CompiledQuery[] = [];
-  const database = new SQLDatabase("Message query performance fixture", ":memory:");
+  class FixtureDatabase extends SQLDatabase {
+    protected override get sqlite() {
+      return fixture;
+    }
+  }
+  const database = new FixtureDatabase("Message query performance fixture", ":memory:");
   // Supply an isolated query connection without starting unrelated text indexing.
   database.dbWriter = new Kysely<DB>({
     dialect: new SqliteDialect({ database: fixture }),

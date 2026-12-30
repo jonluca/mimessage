@@ -15,7 +15,6 @@ import {
   isVideoFile,
 } from "../../utils/attachments";
 
-const CONVERSATION_LIMIT = 4;
 const COLLAPSED_MESSAGE_LIMIT = 3;
 const COLLAPSED_LINK_LIMIT = 6;
 const COLLAPSED_PHOTO_LIMIT = 9;
@@ -372,7 +371,6 @@ export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] 
   const semanticQueryNeedsCommit = useSemanticSearch && queryNeedsCommit;
 
   const queryIdentity = `${useSemanticSearch ? "semantic" : "literal"}:${committedQuery}`;
-  const visibleConversations = conversations.slice(0, CONVERSATION_LIMIT);
   const rawResults = queryNeedsCommit ? EMPTY_SEARCH_RESULTS : results || EMPTY_SEARCH_RESULTS;
   const messageResults = useMemo(() => rawResults.filter((result) => result.text?.trim()), [rawResults]);
   const { documents, links, locations, photos } = useMemo(() => {
@@ -428,7 +426,7 @@ export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] 
     return categorized;
   }, [committedQuery, rawResults, useSemanticSearch]);
   const hasAnyResults =
-    visibleConversations.length > 0 ||
+    conversations.length > 0 ||
     messageResults.length > 0 ||
     photos.length > 0 ||
     links.length > 0 ||
@@ -510,7 +508,7 @@ export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] 
       aria-label="Search results"
       onKeyDown={moveSearchResultFocus}
     >
-      {visibleConversations.length ? (
+      {conversations.length ? (
         <section
           className="sidebar-search-section sidebar-search-conversations"
           aria-labelledby="sidebar-conversations-title"
@@ -519,7 +517,7 @@ export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] 
             Conversations
           </h2>
           <ul className="sidebar-search-conversation-rail">
-            {visibleConversations.map((chat) => (
+            {conversations.map((chat) => (
               <ConversationResult
                 key={chat.chat_id}
                 chat={chat}

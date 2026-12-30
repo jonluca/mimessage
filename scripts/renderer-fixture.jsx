@@ -12,6 +12,7 @@ import { useInitialize, permissionsReady } from "../src/hooks/dataHooks";
 import { NativeModal } from "../src/components/NativeModal";
 import { SemanticSearchInfo } from "../src/components/chat/OpenAiKey";
 import { MessageBubble } from "../src/components/message/MessageBubble";
+import { MessageAvatar } from "../src/components/message/Avatar";
 import { useMimessage, updatePreferences, selectSearchResult } from "../src/context";
 import { register } from "../src/config/registerEventHandlers";
 import { SelectedChat } from "../src/components/chat/SelectedChat";
@@ -317,6 +318,26 @@ async function checkComposer(counts) {
   await unmount(queryClient);
 }
 
+async function checkThumbnails(counts) {
+  let encodes = 0;
+  const image = new Uint8Array([0]);
+  image.toBase64 = () => {
+    encodes++;
+    return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  };
+  const contact = { contactThumbnailImage: image, parsedName: "Thumbnail" };
+  for (const page of [1, 2]) {
+    await flush(() =>
+      root.render(messages.map((row) => <MessageAvatar key={page + "-" + row.message_id} contact={contact} />)),
+    );
+  }
+  check(document.querySelectorAll(".native-avatar-image").length === messages.length, "each row renders the thumbnail");
+  if (!globalThis.fixtureBaseline) {
+    check(encodes === 1, "remounting rows should reuse the same encoded thumbnail");
+  }
+  counts.thumbnailEncodes = encodes;
+}
+
 async function checkSidebar(counts) {
   const compositionChats = [1, 2].map((id) => ({
     chat_id: id,
@@ -453,6 +474,25 @@ async function checkSidebar(counts) {
   await flush(() => document.querySelector(".sidebar-search-error button").click());
   await waitForMessages();
   check(sectionCount("messages") === 3, "failed searches can retry the same query");
+  const aliases = Array.from({ length: 10 }, (_, index) => ({
+    chat_id: index + 1,
+    handles: [],
+    name: "Match " + index,
+    display_name: "Match " + index,
+    sameParticipantChatIds: index < 5 ? [1, 2, 3, 4, 5] : [],
+  }));
+  await flush(() => {
+    client.setQueryData(["getChatList"], (old) => ({ ...old, chats: aliases }));
+    useMimessage.setState({ search: "Match", globalSearch: "Match" });
+  });
+  const suggestions = () => [...document.querySelectorAll(".sidebar-search-conversation-name")];
+  await waitFor(() => suggestions().length === 4, "four distinct matching conversations");
+  check(
+    suggestions()
+      .map((row) => row.textContent)
+      .join(",") === "Match 0,Match 5,Match 6,Match 7",
+    "aliases cannot displace distinct search suggestions",
+  );
   await unmount(client);
 }
 
@@ -605,11 +645,14 @@ async function checkTranscript(counts) {
     "aliases request one shared page " + JSON.stringify(chatPages),
   );
   check(row(200) && !row(1), "initial transcript opens at the latest message");
+  const loadedPages = () => client.getQueryData(["getMessagesPage", [101, 102], null]).pages;
+  const latestPage = loadedPages()[0];
   const scroller = document.querySelector(".message-transcript-list");
   await flush(() => {
     scroller.scrollTop = 0;
   });
   await waitFor(() => chatPages.length >= 2 && row(101) && !row(1), "prepend preserves the first visible message");
+  check(loadedPages()[1] === latestPage, "prepending history keeps the existing page object");
   check(
     chatPages.length === 2 && chatPages[1].options.direction === "older",
     "scrolling to the top loads exactly one previous page",
@@ -708,6 +751,7 @@ window.fixtureResult = (async () => {
     checkRows,
     checkLinks,
     checkComposer,
+    checkThumbnails,
     checkSidebar,
     checkPreferences,
     checkTranscript,

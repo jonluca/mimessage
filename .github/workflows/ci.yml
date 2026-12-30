@@ -61,11 +61,13 @@ jobs:
       - run: yarn test:wrapped
       - run: yarn test:messages
       - run: yarn test:performance
+      - run: yarn test:library
       - run: yarn test:export
       - run: yarn test:snapshots
       - run: yarn test:renderer
       - run: yarn test:liquid-glass
       - run: yarn build
+      - run: yarn test:production
       - run: zip -r build.zip build src/out
 
       - uses: actions/upload-artifact@v7
@@ -272,8 +274,9 @@ jobs:
             ! grep -q "disable-library-validation" <<<"$entitlements"
             ! grep -q "allow-unsigned-executable-memory" <<<"$entitlements"
 
+            local sqlite_arch="${expected_arch/x86_64/x64}"
             for module in \
-              Contents/Resources/app.asar.unpacked/node_modules/better-sqlite3/build/Release/better_sqlite3.node \
+              "Contents/Resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/darwin-$sqlite_arch.node" \
               Contents/Resources/app.asar.unpacked/node_modules/electron-mac-contacts/build/Release/contacts.node \
               Contents/Resources/native/mimessage_liquid_glass.node; do
               test -f "$app/$module"
@@ -350,6 +353,6 @@ jobs:
             dist/latest-mac.yml \
             --clobber
           # The installed 1.1.2 updater cannot enforce the new macOS 13 floor.
-          # Keep Electron 44 builds out of the stable channel until a
+          # Keep macOS 13+ builds out of the stable channel until a
           # Monterey-compatible bridge release has upgraded those clients.
           gh release edit "$GITHUB_REF_NAME" --prerelease --draft=false

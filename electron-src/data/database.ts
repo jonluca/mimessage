@@ -16,6 +16,7 @@ import { appMessagesDbCopy } from "../utils/constants";
 import { getStatsForText } from "../semantic-search/semantic-search-stats";
 import { isSignificantWord } from "../utils/text";
 import { BaseDatabase } from "./base-database";
+import logger from "../utils/logger";
 import { MessageTextIndex } from "./text-index";
 import type { FilteredMessageTextScope, TextSearchFilters } from "./text-index";
 
@@ -55,6 +56,15 @@ const TAPBACK_ADD_TYPE_MIN = 2_000;
 const TAPBACK_ADD_TYPE_MAX = 2_005;
 const TAPBACK_REMOVE_TYPE_MIN = 3_000;
 const TAPBACK_REMOVE_TYPE_MAX = 3_005;
+// Apple stores bare GUIDs and references to a part of a message. Keep the
+// SQL identical in the index definition and the query, including type bounds.
+const TAPBACK_TARGET_SQL = `CASE
+  WHEN associated_message_guid LIKE 'bp:%' THEN SUBSTR(associated_message_guid, 4)
+  WHEN associated_message_guid LIKE 'p:%/%'
+    THEN SUBSTR(associated_message_guid, INSTR(associated_message_guid, '/') + 1)
+  ELSE associated_message_guid END`;
+const TAPBACK_TYPES_SQL = `(associated_message_type BETWEEN ${TAPBACK_ADD_TYPE_MIN} AND ${TAPBACK_ADD_TYPE_MAX}
+  OR associated_message_type BETWEEN ${TAPBACK_REMOVE_TYPE_MIN} AND ${TAPBACK_REMOVE_TYPE_MAX})`;
 const MAX_SEARCH_MESSAGES = 10_000;
 // A single bound value also works for exports with more GUIDs than SQLite parameters.
 const guidList = (guids: string[]) => sql<string>`(SELECT value FROM json_each(${JSON.stringify(guids)}))`;
@@ -97,7 +107,9 @@ interface EnhancedMessage extends JoinedMessageType {
 export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
   private textIndex: MessageTextIndex | undefined;
   private supportsTapbackAssociations = false;
+  private hasTapbackIndex = false;
   private readonly matchingChatDates = new Map<number, boolean>();
+  private staleChatDates?: Set<number>;
 
   constructor(name: string, path: string) {
     super(name, path, undefined, { fileMustExist: true });
@@ -105,18 +117,66 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
 
   protected override onInitialized(sqliteDb: Database): void {
     addMissingMessageColumns(sqliteDb);
-    this.supportsTapbackAssociations = (
-      sqliteDb.prepare("PRAGMA table_info(message)").all() as Array<{ name: string }>
-    ).some((column) => column.name === "associated_message_guid");
-    this.textIndex = new MessageTextIndex(sqliteDb);
-    void this.textIndex.start();
+    const columns = sqliteDb.prepare<[string], string>("SELECT lower(name) FROM pragma_table_info(?, 'main')").pluck();
+    const messageColumns = new Set(columns.all("message"));
+    this.supportsTapbackAssociations = messageColumns.has("associated_message_guid");
+    const textIndex = new MessageTextIndex(sqliteDb);
+    this.textIndex = textIndex;
+    const ready = textIndex.start();
+    // A previous launch may have built both lookups already. Use them while
+    // the text index is being verified, including on the very first page.
+    this.loadConversationIndexes(sqliteDb);
+    void ready.then(
+      () => {
+        if (this.textIndex !== textIndex) {
+          return;
+        }
+        try {
+          if (this.supportsTapbackAssociations && messageColumns.has("associated_message_type")) {
+            sqliteDb.exec(`CREATE INDEX IF NOT EXISTS main.mimessage_tapback_target
+            ON message(${TAPBACK_TARGET_SQL}) WHERE ${TAPBACK_TYPES_SQL}`);
+          }
+          // Only store exceptions, so an ordinary immutable snapshot needs
+          // no per-conversation scan before seeking via the join date.
+          if (columns.all("chat_message_join").includes("message_date")) {
+            sqliteDb.exec(`CREATE TABLE IF NOT EXISTS mimessage_stale_chat_dates AS
+            SELECT DISTINCT j.chat_id
+            FROM chat_message_join AS j CROSS JOIN message AS m ON m.ROWID = j.message_id
+            WHERE j.message_date IS NULL OR j.message_date IS NOT m.date`);
+          }
+          this.loadConversationIndexes(sqliteDb);
+        } catch (error) {
+          logger.warn(`Using unindexed conversation lookups: ${String(error)}`);
+        }
+      },
+      () => {
+        // Text index failures are already logged and surfaced by search.
+      },
+    );
+  }
+
+  private loadConversationIndexes(db: Database) {
+    const lookups = db
+      .prepare<[], string>(`SELECT name FROM main.sqlite_schema
+      WHERE name IN ('mimessage_tapback_target', 'mimessage_stale_chat_dates')`)
+      .pluck()
+      .all();
+    this.hasTapbackIndex = lookups.includes("mimessage_tapback_target");
+    if (lookups.includes("mimessage_stale_chat_dates")) {
+      this.staleChatDates = new Set(
+        db.prepare<[], number>("SELECT chat_id FROM mimessage_stale_chat_dates").pluck().all(),
+      );
+      this.matchingChatDates.clear();
+    }
   }
 
   protected override async prepareForTermination(): Promise<void> {
     const textIndex = this.textIndex;
     this.textIndex = undefined;
     this.supportsTapbackAssociations = false;
+    this.hasTapbackIndex = false;
     this.matchingChatDates.clear();
+    this.staleChatDates = undefined;
     await textIndex?.stop();
   }
 
@@ -171,7 +231,7 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
         "m.is_read as latest_message_is_read",
         "m.is_spam as latest_message_is_spam",
         "text",
-        "attributedBody",
+        sql<Buffer | null>`CASE WHEN m.text IS NULL OR m.text = '' THEN m.attributedBody END`.as("attributedBody"),
         "chat_identifier",
         "display_name",
       ]);
@@ -210,8 +270,19 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
     return min_date == null ? new Date() : fromAppleDate(min_date);
   };
 
-  private getJoinedMessageQuery = () => {
+  private getJoinedMessageQuery = (includeRawMetadata = false) => {
     const db = this.db;
+    // Keep megabyte-scale archives out of SQLite's DISTINCT/sort and the
+    // native-to-JS copy unless we need to decode them or export the raw data.
+    const body = includeRawMetadata
+      ? sql<Buffer | null>`message.attributedBody`
+      : sql<Buffer | null>`CASE
+      WHEN message.text IS NULL OR trim(message.text, char(65532, 65533)) = '' OR attachment.filename IS NOT NULL
+      THEN message.attributedBody END`;
+    const payload = includeRawMetadata
+      ? sql<Buffer | null>`message.payload_data`
+      : sql<Buffer | null>`CASE
+      WHEN message.balloon_bundle_id = 'com.apple.messages.URLBalloonProvider' THEN message.payload_data END`;
     return db
       .selectFrom("message")
       .innerJoin("chat_message_join", "chat_message_join.message_id", "message.ROWID")
@@ -221,7 +292,7 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
         "attachment_id",
         "balloon_bundle_id",
         "message.guid as guid",
-        "attributedBody",
+        body.as("attributedBody"),
         "chat_message_join.chat_id as chat_id",
         "date",
         "date_delivered",
@@ -237,7 +308,7 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
         "item_type",
         "filename",
         "error",
-        "payload_data",
+        payload.as("payload_data"),
         "share_direction",
         "message.service as service",
         "text",
@@ -254,8 +325,8 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
    * linked to more than one requested chat, which would otherwise multiply its
    * attachment rows.
    */
-  private getJoinedMessageQueryForChatIds = (chatIds?: number[]) => {
-    let query = this.getJoinedMessageQuery().where(EXCLUDE_TAPBACKS).distinct();
+  private getJoinedMessageQueryForChatIds = (chatIds?: number[], includeRawMetadata = false) => {
+    let query = this.getJoinedMessageQuery(includeRawMetadata).where(EXCLUDE_TAPBACKS).distinct();
     if (chatIds?.length === 1) {
       return query.where("chat_message_join.chat_id", "=", chatIds[0]);
     }
@@ -291,6 +362,9 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
   // (chat_id, message_date, message_id) index for both ordering and seeks.
   // Some older exports have stale or missing join dates.
   private async canSeekByChatDate(chatId: number) {
+    if (this.staleChatDates) {
+      return !this.staleChatDates.has(chatId);
+    }
     const cached = this.matchingChatDates.get(chatId);
     if (cached !== undefined) {
       return cached;
@@ -510,18 +584,18 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
     if (!targetGuids.length) {
       return;
     }
-    const normalizedTargetGuid = sql<string>`CASE
-      WHEN reaction.associated_message_guid LIKE 'bp:%'
-        THEN SUBSTR(reaction.associated_message_guid, 4)
-      WHEN reaction.associated_message_guid LIKE 'p:%/%'
-        THEN SUBSTR(reaction.associated_message_guid, INSTR(reaction.associated_message_guid, '/') + 1)
-      ELSE reaction.associated_message_guid
-    END`;
-    // The target may be a bare GUID or refer to a particular message part.
-    // Bind one JSON array so a large export only scans its reactions once.
-    const reactionRows = await this.db
-      .selectFrom("message as reaction")
-      .innerJoin("chat_message_join as reaction_cmj", "reaction_cmj.message_id", "reaction.ROWID")
+    // The expression and predicate must match the partial SQLite index.
+    const normalizedTargetGuid = sql.raw<string>(TAPBACK_TARGET_SQL);
+    const reactions = this.db.selectFrom("message as reaction");
+    // With a bound chat ID, SQLite may estimate a tiny conversation and
+    // scan all of its messages. Seek the page's targets before checking chat
+    // membership whenever the snapshot has the target index.
+    const scoped = this.hasTapbackIndex
+      ? reactions
+          .crossJoin("chat_message_join as reaction_cmj")
+          .whereRef("reaction_cmj.message_id", "=", "reaction.ROWID")
+      : reactions.innerJoin("chat_message_join as reaction_cmj", "reaction_cmj.message_id", "reaction.ROWID");
+    const reactionRows = await scoped
       .select([
         normalizedTargetGuid.as("target_guid"),
         "reaction.associated_message_type",
@@ -530,12 +604,7 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
         "reaction.guid as reaction_guid",
       ])
       .where("reaction_cmj.chat_id", "in", [...chatIds])
-      .where(
-        sql<boolean>`(
-            reaction.associated_message_type BETWEEN ${TAPBACK_ADD_TYPE_MIN} AND ${TAPBACK_ADD_TYPE_MAX}
-            OR reaction.associated_message_type BETWEEN ${TAPBACK_REMOVE_TYPE_MIN} AND ${TAPBACK_REMOVE_TYPE_MAX}
-          )`,
-      )
+      .where(sql.raw<boolean>(TAPBACK_TYPES_SQL))
       .where(normalizedTargetGuid, "in", guidList(targetGuids))
       .distinct()
       .orderBy(sql`COALESCE(reaction.date, ${sql.raw(NULL_MESSAGE_DATE_SQL)})`, "asc")
@@ -721,7 +790,7 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
       return [];
     }
     const messages = await this.orderJoinedMessagesChronologically(
-      this.getJoinedMessageQueryForChatIds(chatIds),
+      this.getJoinedMessageQueryForChatIds(chatIds, includeRawMetadata),
     ).execute();
     const enhanced = await this.enhanceMessageResponses(messages);
     return includeRawMetadata ? enhanced : this.stripMessageTransportBlobs(enhanced);
@@ -858,9 +927,10 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
     );
     const textIndex = await this.getCompleteTextIndex();
     const filters: TextSearchFilters = { chatIds };
+    const byChatDate = chatIds.length === 1 && (await this.canSeekByChatDate(chatIds[0]));
     const matchingGuids = regex
-      ? await textIndex.searchRegex(query, filters, boundedLimit)
-      : await textIndex.searchSubstring(query, filters, boundedLimit);
+      ? await textIndex.searchRegex(query, filters, boundedLimit, byChatDate)
+      : await textIndex.searchSubstring(query, filters, boundedLimit, byChatDate);
     if (!matchingGuids.length) {
       return [];
     }
@@ -889,40 +959,85 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
     return query;
   };
 
-  private countMessagesByTimeBuckets = async (year: number, chatIds?: number[]) => {
-    // Format the local timestamp once per row. Calendar transitions (including
-    // DST) must use the same local timezone as the year and date filters.
-    const rows = await this.getMessageQueryByYear(year, chatIds)
+  private countInteractions(year: number, chatIds?: number[]) {
+    const query = this.getMessageQueryByYear(year, chatIds)
       .select([
+        "c.ROWID as chat_id",
         "message.is_from_me",
-        sql<string>`strftime('%Y%m%H%w', ${LOCAL_SECONDS}, 'unixepoch', 'localtime')`.as("bucket"),
-        sql<number>`count(*)`.as("count"),
+        "message.handle_id",
+        sql<number | null>`${LOCAL_SECONDS}`.as("seconds"),
       ])
-      .where("message.date", "is not", null)
       .where("message.is_from_me", "in", [0, 1])
-      .groupBy(["bucket", "message.is_from_me"])
-      .execute();
-
+      .compile();
+    // Stream one narrow row per chat association, retaining only the bins.
+    // The SQLite driver otherwise materializes the entire result or awaits
+    // each individual row. A single local date supplies all calendar fields.
+    const rows = this.sqlite
+      .prepare<unknown[], InferResult<typeof query>[number]>(query.sql)
+      .iterate(...query.parameters);
+    const messageCount = { sent: 0, received: 0 };
+    interface ChatCounts {
+      message_count: number;
+      late: number;
+    }
+    const chats = { sent: new Map<number, ChatCounts>(), received: new Map<number, ChatCounts>() };
+    const handles = chatIds?.length
+      ? { sent: new Map<number | null, number>(), received: new Map<number | null, number>() }
+      : null;
     const calendarYears = new Map<number, number>();
     const byHour = Array<number>(24).fill(0);
     const byMonth = Array<number>(12).fill(0);
     const months = { received: Array<number>(12).fill(0), sent: Array<number>(12).fill(0) };
     const weekdays = { received: Array<number>(7).fill(0), sent: Array<number>(7).fill(0) };
-    for (const { bucket, count, is_from_me } of rows) {
-      if (!bucket) {
+    const date = new Date();
+    for (const { chat_id, handle_id, is_from_me, seconds } of rows) {
+      const origin = is_from_me ? "sent" : "received";
+      messageCount[origin]++;
+      let chat = chats[origin].get(chat_id!);
+      if (!chat) {
+        chat = { message_count: 0, late: 0 };
+        chats[origin].set(chat_id!, chat);
+      }
+      chat.message_count++;
+      if (handles) {
+        const counts = handles[origin];
+        counts.set(handle_id, (counts.get(handle_id) ?? 0) + 1);
+      }
+      if (seconds === null) {
         continue;
       }
-      const origin = is_from_me ? "sent" : "received";
-      const month = Number(bucket.slice(4, 6)) - 1;
-      byMonth[month] += count;
-      byHour[Number(bucket.slice(6, 8))] += count;
-      months[origin][month] += count;
-      weekdays[origin][Number(bucket[8])] += count;
+      date.setTime(seconds * 1000);
+      const month = date.getMonth();
+      const hour = date.getHours();
+      if (hour < 5) {
+        chat.late++;
+      }
+      byMonth[month]++;
+      byHour[hour]++;
+      months[origin][month]++;
+      weekdays[origin][date.getDay()]++;
       if (!year) {
-        const calendarYear = Number(bucket.slice(0, 4));
-        calendarYears.set(calendarYear, (calendarYears.get(calendarYear) ?? 0) + count);
+        const calendarYear = date.getFullYear();
+        calendarYears.set(calendarYear, (calendarYears.get(calendarYear) ?? 0) + 1);
       }
     }
+
+    const rankedChats = (counts: Map<number, ChatCounts>) =>
+      Array.from(counts, ([chat_id, stats]) => ({ chat_id, ...stats })).sort(
+        (a, b) => b.message_count - a.message_count || a.chat_id - b.chat_id,
+      );
+    const ranked = { sent: rankedChats(chats.sent), received: rankedChats(chats.received) };
+    const allChats = (counts: typeof ranked.sent) =>
+      counts.map(({ chat_id, message_count }) => ({ chat_id, message_count }));
+    const lateChats = (counts: typeof ranked.sent) =>
+      counts
+        .filter(({ late }) => late)
+        .map(({ chat_id, late }) => ({ chat_id, message_count: late }))
+        .sort((a, b) => b.message_count - a.message_count);
+    const rankedHandles = (counts: Map<number | null, number>) =>
+      Array.from(counts, ([handle_id, message_count]) => ({ handle_id, message_count })).sort(
+        (a, b) => b.message_count - a.message_count || (a.handle_id ?? -Infinity) - (b.handle_id ?? -Infinity),
+      );
 
     const named = <Key extends "month" | "weekday">(counts: number[], names: string[], key: Key) =>
       counts
@@ -933,6 +1048,12 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
         .filter(({ message_count }) => message_count > 0)
         .sort((a, b) => b.message_count - a.message_count);
     return {
+      messageCount,
+      chatInteractions: { sent: allChats(ranked.sent), received: allChats(ranked.received) },
+      lateNightInteractions: { sent: lateChats(ranked.sent), received: lateChats(ranked.received) },
+      handleInteractions: handles
+        ? { sent: rankedHandles(handles.sent), received: rankedHandles(handles.received) }
+        : null,
       byYear: Array.from(calendarYears, ([year, count]) => ({ year, count })).sort((a, b) => a.year - b.year),
       byMonth,
       byHour,
@@ -945,56 +1066,7 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
         sent: named(weekdays.sent, WRAPPED_WEEKDAY_NAMES, "weekday"),
       },
     };
-  };
-
-  private countChatInteractions = async (year: number, chatIds?: number[]) => {
-    const rows = await this.getMessageQueryByYear(year, chatIds)
-      .select([
-        "c.ROWID as chat_id",
-        "message.is_from_me",
-        sql<number>`count(*)`.as("message_count"),
-        sql<number>`count(*) FILTER (WHERE strftime('%H', ${LOCAL_SECONDS}, 'unixepoch', 'localtime') < '05')`.as(
-          "late",
-        ),
-      ])
-      .where("message.is_from_me", "in", [0, 1])
-      .groupBy(["c.ROWID", "message.is_from_me"])
-      .orderBy("message_count", "desc")
-      .execute();
-    type Counts = { chat_id: number | null; message_count: number }[];
-    const messageCount = { sent: 0, received: 0 };
-    const chatInteractions = { sent: [] as Counts, received: [] as Counts };
-    const lateNightInteractions = { sent: [] as Counts, received: [] as Counts };
-    for (const { chat_id, message_count, is_from_me, late } of rows) {
-      const origin = is_from_me ? "sent" : "received";
-      messageCount[origin] += message_count;
-      chatInteractions[origin].push({ chat_id, message_count });
-      if (late) {
-        lateNightInteractions[origin].push({ chat_id, message_count: late });
-      }
-    }
-    for (const counts of Object.values(lateNightInteractions)) {
-      counts.sort((a, b) => b.message_count - a.message_count);
-    }
-    return { messageCount, chatInteractions, lateNightInteractions };
-  };
-
-  private countMessagesByHandle = async (year: number, chatIds?: number[]) => {
-    if (!chatIds?.length) {
-      return null;
-    }
-    const rows = await this.getMessageQueryByYear(year, chatIds)
-      .select(["message.handle_id", "message.is_from_me", sql<number>`count(*)`.as("message_count")])
-      .where("message.is_from_me", "in", [0, 1])
-      .groupBy(["message.handle_id", "message.is_from_me"])
-      .orderBy("message_count", "desc")
-      .execute();
-    const counts = (origin: number) =>
-      rows
-        .filter((row) => row.is_from_me === origin)
-        .map(({ handle_id, message_count }) => ({ handle_id, message_count }));
-    return { sent: counts(1), received: counts(0) };
-  };
+  }
 
   private getMostPopularOpeners = async (year: number, chatIds?: number[]) => {
     // Fetch both directions together, retaining the indexed first-date lookup
@@ -1010,7 +1082,13 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
             .whereRef("cmj2.chat_id", "=", "c.ROWID"),
         ),
       )
-      .select(["message.is_from_me", "text", "attributedBody"])
+      .select([
+        "message.is_from_me",
+        "text",
+        sql<Buffer | null>`CASE WHEN message.text IS NULL OR message.text = '' THEN message.attributedBody END`.as(
+          "attributedBody",
+        ),
+      ])
       .where("message.is_from_me", "in", [0, 1])
       .orderBy("message.date", "asc")
       .execute();
@@ -1034,17 +1112,20 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
   };
 
   calculateWrappedStats = async (year: number, chatIds?: number[]) => {
-    const [chatStats, handleInteractions, timeBuckets, mostPopularOpeners] = await Promise.all([
-      this.countChatInteractions(year, chatIds),
-      this.countMessagesByHandle(year, chatIds),
-      this.countMessagesByTimeBuckets(year, chatIds),
-      this.getMostPopularOpeners(year, chatIds),
-    ]);
-    const { monthlyInteractions, weekdayInteractions, ...chartStats } = timeBuckets;
+    const {
+      messageCount,
+      chatInteractions,
+      lateNightInteractions,
+      handleInteractions,
+      monthlyInteractions,
+      weekdayInteractions,
+      ...chartStats
+    } = this.countInteractions(year, chatIds);
+    const mostPopularOpeners = await this.getMostPopularOpeners(year, chatIds);
     const byHandle: { handleId: number; count: number }[] = [];
     if (handleInteractions) {
-      if (chatStats.messageCount.sent) {
-        byHandle.push({ handleId: 0, count: chatStats.messageCount.sent });
+      if (messageCount.sent) {
+        byHandle.push({ handleId: 0, count: messageCount.sent });
       }
       for (const { handle_id, message_count } of handleInteractions.received) {
         if (handle_id && handle_id > 0) {
@@ -1054,7 +1135,9 @@ export class SQLDatabase extends BaseDatabase<MessagesDatabase> {
       byHandle.sort((a, b) => b.count - a.count || a.handleId - b.handleId);
     }
     return {
-      ...chatStats,
+      messageCount,
+      chatInteractions,
+      lateNightInteractions,
       handleInteractions,
       weekdayInteractions,
       monthlyInteractions,

@@ -91,6 +91,45 @@ async function verifyIndexResume() {
   }
 }
 
+async function verifyBatchedValidation() {
+  const db = createMessagesFixture(":memory:");
+  const index = new MessageTextIndex(db);
+  try {
+    await index.start();
+    await index.stop();
+    db.exec("INSERT INTO message_fts(rowid, text) VALUES (1, 'stale')");
+    await index.start();
+    assert.equal(db.prepare("SELECT count(*) FROM message_fts").pluck().get(), 0);
+    await index.stop();
+
+    // Two full validation batches, gaps in the IDs, and a final batch of
+    // messages with no indexable content.
+    db.exec(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 16384)
+      INSERT INTO message(ROWID, guid, text) SELECT i * 2, 'id-' || i, ' body ' || char(65532) || i || ' ' FROM n;
+      INSERT INTO message(guid, text) VALUES (NULL, 'missing'), ('', 'empty'), ('blank', char(65533) || ' ');
+    `);
+    await index.start();
+    const complete = index.getStatus()!;
+    assert.equal(complete.projectedMessageCount, 16_384);
+    assert.equal(db.prepare("SELECT text FROM message_fts WHERE rowid = 32768").pluck().get(), "body 16384");
+    await index.stop();
+    const validating = index.start();
+    await index.stop();
+    await assert.rejects(validating, /cancelled/);
+    await index.start();
+    assert.deepEqual(index.getStatus(), complete, "a cancelled check must not discard a valid snapshot");
+    await index.stop();
+    db.exec("UPDATE message_fts SET rowid = 29999 WHERE rowid = 30000");
+    await index.start();
+    assert.notEqual(index.getStatus()!.sourceFingerprint, complete.sourceFingerprint);
+    assert.equal(db.prepare("SELECT text FROM message_fts WHERE rowid = 30000").pluck().get(), "body 15000");
+  } finally {
+    await index.stop();
+    db.close();
+  }
+}
+
 const run = async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "mimessage-snapshot-fixture-"));
   const destinationPath = path.join(directory, "existing-messages.db");
@@ -198,7 +237,11 @@ const run = async () => {
     }
 
     // Counts and max ROWID alone cannot detect edits or replacement databases.
-    validSource.exec("UPDATE message SET text = 'edited in WAL' WHERE guid = 'wal-message'");
+    validSource.exec(`
+      UPDATE message SET text = 'edited in WAL' WHERE guid = 'wal-message';
+      CREATE INDEX mimessage_tapback_target ON message(guid);
+      CREATE TABLE mimessage_stale_chat_dates AS SELECT 1 AS chat_id;
+    `);
     const changedStage = await stageDbSnapshot(validPath, destinationPath);
     try {
       assert.equal(await isUnchangedDbSnapshot(changedStage, destinationPath), false);
@@ -227,7 +270,9 @@ const run = async () => {
       assert.equal(updated.prepare<[], { text: string }>("SELECT text FROM message").get()?.text, "edited in WAL");
       assert.equal(
         updated
-          .prepare("SELECT 1 FROM sqlite_schema WHERE name IN ('mimessage_text_index_state', 'message_fts')")
+          .prepare(`SELECT 1 FROM sqlite_schema WHERE name IN (
+            'mimessage_text_index_state', 'message_fts', 'mimessage_tapback_target', 'mimessage_stale_chat_dates'
+          )`)
           .get(),
         undefined,
         "changed source cannot inherit the previous projection or semantic identity",
@@ -265,4 +310,5 @@ const run = async () => {
 
 await verifyLifecycle();
 await verifyIndexResume();
+await verifyBatchedValidation();
 await run();

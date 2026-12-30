@@ -114,6 +114,13 @@ export class BaseDatabase<T> {
 
   protected async prepareForTermination(): Promise<void> {}
 
+  protected get sqlite(): Database {
+    if (!this.nativeDb) {
+      throw new Error(`${this.name} not initialized!`);
+    }
+    return this.nativeDb;
+  }
+
   get db() {
     if (!this.dbWriter) {
       throw new Error(`${this.name} not initialized!`);

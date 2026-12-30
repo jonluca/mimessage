@@ -1,4 +1,3 @@
-import OpenAI from "openai";
 import dbWorker from "../workers/database-worker";
 import { handleIpc } from "../ipc/ipc";
 import logger from "../utils/logger";
@@ -57,15 +56,16 @@ export const createEmbeddings = async ({ openAiKey }: { openAiKey: string }) => 
 
 const createEmbeddingsInternal = async (openAiKey: string) => {
   logger.info("Creating embeddings");
-  const [snapshotId, messageCount] = await Promise.all([
+  const [snapshotId, messageCount, store] = await Promise.all([
     dbWorker.worker.getTextIndexSnapshotId(),
     dbWorker.worker.countAllMessageTextRecords(),
+    dbWorker.getEmbeddingsWorker(),
   ]);
   await assertTextIndexSnapshot(snapshotId);
 
   const [completedAlready, indexIsCurrent] = await Promise.all([
-    dbWorker.embeddingsWorker.countCompletedMessages(snapshotId, OPENAI_EMBEDDING_MODEL),
-    dbWorker.embeddingsWorker.isSemanticIndexCurrent(snapshotId, OPENAI_EMBEDDING_MODEL),
+    store.countCompletedMessages(snapshotId, OPENAI_EMBEDDING_MODEL),
+    store.isSemanticIndexCurrent(snapshotId, OPENAI_EMBEDDING_MODEL),
   ]);
   if (indexIsCurrent && completedAlready === messageCount) {
     embeddingsProgress = {
@@ -82,8 +82,9 @@ const createEmbeddingsInternal = async (openAiKey: string) => {
     totalRecords: messageCount,
   };
 
+  const { default: OpenAI } = await import("openai");
   const openai = new OpenAI({ apiKey: openAiKey });
-  const generationId = await dbWorker.embeddingsWorker.beginSourceGeneration(snapshotId, OPENAI_EMBEDDING_MODEL);
+  const generationId = await store.beginSourceGeneration(snapshotId, OPENAI_EMBEDDING_MODEL);
 
   try {
     let beforeRowId: number | undefined;
@@ -97,7 +98,7 @@ const createEmbeddingsInternal = async (openAiKey: string) => {
 
       beforeRowId = records[records.length - 1].rowId;
       const chunks = getEmbeddingInputs(records, await getSemanticTokenizer());
-      await dbWorker.embeddingsWorker.insertEmbeddingSources(
+      await store.insertEmbeddingSources(
         generationId,
         OPENAI_EMBEDDING_MODEL,
         chunks.map((chunk) => ({
@@ -109,7 +110,7 @@ const createEmbeddingsInternal = async (openAiKey: string) => {
       );
 
       const uniqueChunks = [...new Map(chunks.map((chunk) => [chunk.input, chunk])).values()];
-      const existingText = await dbWorker.embeddingsWorker.getExistingText(
+      const existingText = await store.getExistingText(
         uniqueChunks.map((chunk) => chunk.input),
         OPENAI_EMBEDDING_MODEL,
       );
@@ -133,12 +134,7 @@ const createEmbeddingsInternal = async (openAiKey: string) => {
     }
 
     await assertTextIndexSnapshot(snapshotId);
-    await dbWorker.embeddingsWorker.promoteSourceGeneration(
-      generationId,
-      snapshotId,
-      OPENAI_EMBEDDING_MODEL,
-      messageCount,
-    );
+    await store.promoteSourceGeneration(generationId, snapshotId, OPENAI_EMBEDDING_MODEL, messageCount);
     await assertTextIndexSnapshot(snapshotId);
     embeddingsProgress = {
       completedRecords: messageCount,
@@ -148,7 +144,7 @@ const createEmbeddingsInternal = async (openAiKey: string) => {
     logger.info("Done creating embeddings");
   } catch (error) {
     try {
-      await dbWorker.embeddingsWorker.discardSourceGeneration(generationId);
+      await store.discardSourceGeneration(generationId);
     } catch (discardError) {
       logger.error("Failed to discard an incomplete semantic-search generation");
       logger.error(discardError);
@@ -168,13 +164,14 @@ export async function semanticQuery({ queryText, openAiKey, snapshotId, allowedT
   if (allowedTexts && !allowedTexts.length) {
     return [];
   }
-  const store = dbWorker.embeddingsWorker;
+  const store = await dbWorker.getEmbeddingsWorker();
   const cached =
     (await store.getQueryEmbedding(queryText, OPENAI_EMBEDDING_MODEL)) ??
     (await store.getEmbeddingByText(queryText, OPENAI_EMBEDDING_MODEL, snapshotId));
   let floatEmbedding = cached?.embedding;
   if (!floatEmbedding) {
     const startedAt = performance.now();
+    const { default: OpenAI } = await import("openai");
     const openai = new OpenAI({ apiKey: openAiKey });
     const openAiResponse = await openai.embeddings.create({
       input: queryText,
@@ -204,8 +201,8 @@ handleIpc("getEmbeddingsCompleted", () => embeddingsProgress);
 
 handleIpc("calculateSemanticSearchStatsEnhanced", async () => {
   const stats = await dbWorker.worker.calculateSemanticSearchStats();
-  const localDb = dbWorker.embeddingsWorker;
   try {
+    const localDb = await dbWorker.getEmbeddingsWorker();
     const snapshotId = await dbWorker.worker.getTextIndexSnapshotId();
     const count = await localDb.countCompletedMessages(snapshotId, OPENAI_EMBEDDING_MODEL);
     return { ...stats, completedAlready: count };
@@ -243,7 +240,8 @@ handleIpc(
       ? await dbWorker.worker.getMessageTextScopeForFilters(chatIds, handleIds, startDate, endDate)
       : undefined;
     await assertTextIndexSnapshot(snapshotId);
-    if (!(await dbWorker.embeddingsWorker.isSemanticIndexCurrent(snapshotId, OPENAI_EMBEDDING_MODEL))) {
+    const store = await dbWorker.getEmbeddingsWorker();
+    if (!(await store.isSemanticIndexCurrent(snapshotId, OPENAI_EMBEDDING_MODEL))) {
       throw new Error("Set up semantic search in Settings for the current Messages library, or use text search.");
     }
 
@@ -257,7 +255,7 @@ handleIpc(
     await assertTextIndexSnapshot(snapshotId);
     logger.info(`Got ${messageTexts.length} results in ${performance.now() - startedAt}ms`);
 
-    const guids = await dbWorker.embeddingsWorker.getMessageGuidsForText(
+    const guids = await store.getMessageGuidsForText(
       messageTexts,
       snapshotId,
       MAX_SEMANTIC_GUIDS,

@@ -1,6 +1,18 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import type { Contact } from "electron-mac-contacts";
 import { SystemSymbol } from "../SystemSymbol";
+
+// A contact can appear in many virtualized rows. Reuse its encoded image
+// across mounts without keeping old contact lists alive after an import.
+const imageSources = new WeakMap<Uint8Array, string>();
+function imageSource(bytes: Uint8Array) {
+  let src = imageSources.get(bytes);
+  if (!src) {
+    src = `data:image/png;base64,${bytes.toBase64()}`;
+    imageSources.set(bytes, src);
+  }
+  return src;
+}
 
 export const MessageAvatar = ({
   contact,
@@ -12,7 +24,7 @@ export const MessageAvatar = ({
   contact: null | undefined | Contact;
 }) => {
   const image = contact?.contactThumbnailImage?.length ? contact.contactThumbnailImage : contact?.contactImage;
-  const src = useMemo(() => (image?.length ? `data:image/png;base64,${image.toBase64()}` : undefined), [image]);
+  const src = image?.length ? imageSource(image) : undefined;
   const [failed, setFailed] = useState<string>();
   const name = contact?.parsedName || fallback || "";
   const hasImage = src && failed !== src;

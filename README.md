@@ -40,10 +40,10 @@ Use `yarn dev:workers` to exercise the production database workers. `yarn gen-ty
 ```bash
 yarn format:check && yarn lint && yarn typecheck
 yarn test:messages && yarn test:wrapped && yarn test:snapshots
-yarn test:export && yarn test:renderer && yarn test:performance
+yarn test:export && yarn test:renderer && yarn test:performance && yarn test:library
 yarn test:semantic --benchmark
 yarn test:signing && yarn test:liquid-glass
-yarn build
+yarn build && yarn test:production
 ```
 
 The fixtures use synthetic data and make no embedding requests. Benchmarks check result equivalence and report machine-dependent timings. Use `yarn lint:staged` to fix only staged files.
@@ -62,7 +62,7 @@ The release job uses these repository secrets.
 | `CSC_LINK`         | Base64 PKCS#12 archive with the Developer ID Application certificate and private key |
 | `CSC_KEY_PASSWORD` | Password for the PKCS#12 archive                                                     |
 
-The API key replaces the legacy `APPLE_ID` and `APPLE_ID_PASSWORD` credentials. Installation applies the [temporary keychain password fix](https://github.com/electron-userland/electron-builder/pull/10172) to Electron Builder 26.15.3. `yarn test:signing` checks that keychain operations and certificate imports use their respective passwords. Remove the patch when upgrading to a release that includes the fix.
+The API key replaces the legacy `APPLE_ID` and `APPLE_ID_PASSWORD` credentials. `yarn test:signing` checks that keychain operations and certificate imports use their respective passwords.
 
 ## Credits
 

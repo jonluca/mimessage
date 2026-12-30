@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { useMimessage } from "../../context";
 import { SystemSymbol } from "../SystemSymbol";
 
+const LITERAL_SEARCH_DELAY_MS = 140;
+
 const clearSearch = () => useMimessage.setState({ search: null, globalSearch: null, selectedSearchMessageId: null });
 
 export const SearchBar = () => {
@@ -14,7 +16,7 @@ export const SearchBar = () => {
     if (semantic || query === committed) {
       return;
     }
-    const timer = setTimeout(() => useMimessage.setState({ globalSearch: query }), 200);
+    const timer = setTimeout(() => useMimessage.setState({ globalSearch: query }), LITERAL_SEARCH_DELAY_MS);
     return () => clearTimeout(timer);
   }, [committed, query, semantic]);
 
@@ -96,7 +98,7 @@ export const Filter = () => {
           const nextValue = event.currentTarget.value;
           setValue(nextValue);
           clearTimeout(timer.current);
-          timer.current = setTimeout(() => setFilter(nextValue || null), 350);
+          timer.current = setTimeout(() => setFilter(nextValue || null), regexSearch ? 350 : LITERAL_SEARCH_DELAY_MS);
         }}
         onKeyDown={(event) => {
           if (event.key === "Escape" && !event.nativeEvent.isComposing && value) {
