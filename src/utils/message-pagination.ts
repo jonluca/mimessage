@@ -13,37 +13,30 @@ export const getLocalMessageIndex = (virtualIndex: number, firstItemIndex: numbe
 
 const getStoredMessageKey = (message: Message) => message.message_id ?? message.guid;
 
-export const mergeMessagePages = (pages: MessagesPage[]): Message[] => {
+export const mergeMessagePages = (pages: MessagesPage[] = [], pageParams: MessagePageOptions[] = []) => {
+  const initialPage = pageParams.findIndex((param) => !param.direction);
+  const first = pages[initialPage]?.messages[0];
+  const initialKey = first && getStoredMessageKey(first);
   const seen = new Set<number | string>();
   const messages: Message[] = [];
-  for (const page of pages) {
+  let prependedMessageCount = 0;
+  for (const [index, page] of pages.entries()) {
+    if (!first && index === initialPage) {
+      prependedMessageCount = messages.length;
+    }
     for (const message of page.messages) {
       const key = getStoredMessageKey(message);
       if (key === null || seen.has(key)) {
         continue;
       }
+      if (key === initialKey) {
+        prependedMessageCount = messages.length;
+      }
       seen.add(key);
       messages.push(message);
     }
   }
-  return messages;
-};
-
-export const getPrependedMessageCount = (pages: MessagesPage[], pageParams: MessagePageOptions[]) => {
-  const initialPageIndex = pageParams.findIndex((pageParam) => !pageParam.direction);
-  if (initialPageIndex <= 0) {
-    return 0;
-  }
-
-  const initialMessage = pages[initialPageIndex]?.messages[0];
-  if (!initialMessage) {
-    return mergeMessagePages(pages.slice(0, initialPageIndex)).length;
-  }
-  const initialKey = getStoredMessageKey(initialMessage);
-  return Math.max(
-    0,
-    mergeMessagePages(pages).findIndex((message) => getStoredMessageKey(message) === initialKey),
-  );
+  return { messages, prependedMessageCount };
 };
 
 export const getTranscriptItemKey = (index: number, item: TranscriptItem) => {

@@ -1,4 +1,3 @@
-// deconstructing assignment
 import { getAllContacts, getAuthStatus, requestAccess } from "electron-mac-contacts";
 import { shell } from "electron";
 import { open } from "node:fs/promises";
@@ -6,9 +5,9 @@ import logger from "../utils/logger";
 import { setSkipContactsPermsCheck, shouldSkipContactsCheck } from "../options";
 import { messagesDb } from "../utils/constants";
 import { handleIpc } from "./ipc";
-import { v4 as uuid } from "uuid";
+import { randomUUID } from "node:crypto";
 
-type PermissionStatus = "authorized" | "denied" | "not determined" | "restricted" | "unknown";
+import type { Permissions, PermissionStatus } from "../../src/interfaces";
 
 const FULL_DISK_ACCESS_SETTINGS = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 const CONTACTS_SETTINGS = "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts";
@@ -33,7 +32,7 @@ const contactsPermissionStatus = (): PermissionStatus => {
   return "not determined";
 };
 
-export const messagesDatabasePermissionStatus = async (): Promise<PermissionStatus> => {
+const messagesDatabasePermissionStatus = async (): Promise<PermissionStatus> => {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     // An actual read of the protected database is authoritative. Generic TCC
@@ -56,61 +55,43 @@ export const messagesDatabasePermissionStatus = async (): Promise<PermissionStat
 };
 
 handleIpc("contacts", async () => {
-  const status = getAuthStatus();
-  if (!hasContactsAccess(status)) {
+  if (!hasContactsAccess(getAuthStatus())) {
     return [];
   }
   const contacts = await getAllContacts(["contactThumbnailImage"]);
   for (const c of contacts) {
-    c.identifier = c.identifier || uuid();
+    c.identifier ||= randomUUID();
   }
   return contacts;
 });
-handleIpc("skipContactsCheck", () => {
-  setSkipContactsPermsCheck();
-});
+handleIpc("skipContactsCheck", setSkipContactsPermsCheck);
 
-export const requestContactsPerms = async () => {
-  try {
-    const skipContactsCheck = shouldSkipContactsCheck();
-    if (skipContactsCheck) {
-      return true;
+export const requestPermissions = async () => {
+  if (!shouldSkipContactsCheck()) {
+    try {
+      const status = contactsPermissionStatus();
+      if (status === "not determined") {
+        await requestAccess();
+      } else if (status === "denied" || status === "restricted") {
+        await shell.openExternal(CONTACTS_SETTINGS);
+      }
+    } catch (error) {
+      logger.error(error);
     }
-    const status = getAuthStatus();
-    if (status === "Not Determined") {
-      await requestAccess();
-    } else if (status === "Denied" || status === "Restricted") {
-      await shell.openExternal(CONTACTS_SETTINGS);
-    }
-    const newStatus = getAuthStatus();
-
-    return hasContactsAccess(newStatus);
-  } catch (e) {
-    logger.error(e);
-    return "unknown";
+  }
+  if ((await messagesDatabasePermissionStatus()) !== "authorized") {
+    await shell.openExternal(FULL_DISK_ACCESS_SETTINGS);
   }
 };
-handleIpc("requestContactsPerms", requestContactsPerms);
-
-export const requestFullDiskAccess = async () => {
-  const diskAccessStatus = await messagesDatabasePermissionStatus();
-  if (diskAccessStatus === "authorized") {
-    return true;
-  }
-  await shell.openExternal(FULL_DISK_ACCESS_SETTINGS);
-  return diskAccessStatus;
-};
-handleIpc("fullDiskAccess", requestFullDiskAccess);
+handleIpc("requestPerms", requestPermissions);
 handleIpc("openPrivacySettings", async (pane: keyof typeof PRIVACY_SETTINGS) => {
-  const destination = PRIVACY_SETTINGS[pane];
-  if (!destination) {
+  if (!Object.hasOwn(PRIVACY_SETTINGS, pane)) {
     throw new Error("Unknown privacy settings pane");
   }
-  await shell.openExternal(destination);
+  await shell.openExternal(PRIVACY_SETTINGS[pane]);
 });
-handleIpc("checkPermissions", async () => {
-  const diskAccessStatus = await messagesDatabasePermissionStatus();
-  const contactsStatus = contactsPermissionStatus();
-  const skipContactsCheck = shouldSkipContactsCheck();
-  return { contactsStatus: skipContactsCheck ? "authorized" : contactsStatus, diskAccessStatus };
-});
+handleIpc("checkPermissions", async (): Promise<Permissions> => ({
+  contactsStatus: contactsPermissionStatus(),
+  contactsSkipped: shouldSkipContactsCheck(),
+  diskAccessStatus: await messagesDatabasePermissionStatus(),
+}));

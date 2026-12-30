@@ -1,13 +1,11 @@
 import type { MenuItemConstructorOptions } from "electron";
 import { app, dialog, Menu, shell } from "electron";
-import isDev from "electron-is-dev";
-import { windows } from "../index";
-import { showApp } from "../utils/util";
-import { requestContactsPerms, requestFullDiskAccess } from "../ipc/ipc-onboarding";
+import { devToolsEnabled } from "../constants";
+import { requestPermissions as promptForPermissions } from "../ipc/ipc-onboarding";
 import { clearSkipContactsPermsCheck } from "../options";
 import logger, { logPath } from "../utils/logger";
 import dbWorker from "../workers/database-worker";
-import { getMainWindow, showSettingsWindow } from "./main-window";
+import { showApp, showSettingsWindow } from "./main-window";
 
 export const getMenu = () => {
   const openSettings = async () => {
@@ -20,8 +18,29 @@ export const getMenu = () => {
 
   const requestPermissions = async () => {
     clearSkipContactsPermsCheck();
-    await requestContactsPerms();
-    await requestFullDiskAccess();
+    await promptForPermissions();
+  };
+
+  const sendCommand = async (command: "composeNewMessage" | "openWrapped") => {
+    try {
+      const window = await showApp();
+      if (!window.isDestroyed()) {
+        window.webContents.send(command);
+      }
+    } catch (error) {
+      logger.error(error);
+    }
+  };
+
+  const reloadMessages = async (source?: string) => {
+    try {
+      await dbWorker.copyLocalDbFromPath(source);
+      app.relaunch();
+      app.quit();
+    } catch (error) {
+      logger.error(error);
+      dialog.showErrorBox("Couldn’t load messages", error instanceof Error ? error.message : String(error));
+    }
   };
 
   const menuTemplate: MenuItemConstructorOptions[] = [
@@ -31,26 +50,13 @@ export const getMenu = () => {
         {
           label: "New Message",
           accelerator: "CmdOrCtrl+N",
-          click: () => {
-            const window = getMainWindow();
-            if (!window) {
-              void showApp();
-              return;
-            }
-            window.show();
-            window.focus();
-            window.webContents.send("composeNewMessage");
-          },
+          click: () => sendCommand("composeNewMessage"),
         },
         { type: "separator" },
         { label: "Show Mimessage", click: showApp },
         {
           label: "Load New Messages",
-          click: async () => {
-            await dbWorker.copyLocalDb();
-            app.relaunch();
-            app.quit();
-          },
+          click: () => reloadMessages(),
         },
         {
           label: "Load Custom chat.db…",
@@ -62,23 +68,12 @@ export const getMenu = () => {
             if (location.canceled) {
               return;
             }
-            await dbWorker.copyLocalDbFromPath(location.filePaths[0]);
-            app.relaunch();
-            app.quit();
+            await reloadMessages(location.filePaths[0]);
           },
         },
         {
           label: "iMessage Wrapped…",
-          click: () => {
-            const window = getMainWindow();
-            if (!window) {
-              void showApp();
-              return;
-            }
-            window.show();
-            window.focus();
-            window.webContents.send("openWrapped");
-          },
+          click: () => sendCommand("openWrapped"),
         },
         { type: "separator" },
         { role: "close" },
@@ -111,7 +106,7 @@ export const getMenu = () => {
         { role: "zoomOut" },
         { type: "separator" },
         { role: "togglefullscreen" },
-        ...(isDev || process.argv.includes("--devTools")
+        ...(devToolsEnabled
           ? ([
               { type: "separator" },
               { role: "reload" },
@@ -168,19 +163,7 @@ export const getMenu = () => {
         { role: "hideOthers" },
         { role: "unhide" },
         { type: "separator" },
-        {
-          label: `Quit ${app.getName()}`,
-          accelerator: "CmdOrCtrl+Q",
-          click: () => {
-            logger.info("Cmd + Q is pressed");
-            for (const win of [...windows]) {
-              if (!win.isDestroyed()) {
-                win.close();
-              }
-            }
-            app.quit();
-          },
-        },
+        { role: "quit" },
       ],
     });
   } else {

@@ -3,11 +3,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import SqliteDb from "better-sqlite3";
+import { messageSchema } from "./message-fixture-schema";
 import { SQLDatabase } from "../electron-src/data/database";
 import { searchRegexRowsInWorker } from "../electron-src/data/regex-worker-search";
 import {
   getLocalMessageIndex,
-  getPrependedMessageCount,
   getTranscriptItemKey,
   mergeMessagePages,
   MESSAGE_VIRTUAL_INDEX_BASE,
@@ -100,48 +100,7 @@ const run = async () => {
   const databasePath = path.join(directory, "messages.sqlite");
   const fixture = new SqliteDb(databasePath);
   fixture.exec(`
-    CREATE TABLE message (
-      guid TEXT NOT NULL,
-      attributedBody BLOB,
-      balloon_bundle_id TEXT,
-      date INTEGER,
-      date_delivered INTEGER,
-      date_read INTEGER,
-      group_action_type INTEGER DEFAULT 0,
-      group_title TEXT,
-      other_handle INTEGER DEFAULT 0,
-      handle_id INTEGER,
-      is_from_me INTEGER DEFAULT 0,
-      is_delivered INTEGER DEFAULT 0,
-      is_read INTEGER DEFAULT 1,
-      item_type INTEGER DEFAULT 0,
-      error INTEGER DEFAULT 0,
-      payload_data BLOB,
-      share_direction INTEGER,
-      service TEXT,
-      text TEXT,
-      thread_originator_guid TEXT,
-      thread_originator_part TEXT,
-      type INTEGER DEFAULT 0,
-      associated_message_type INTEGER DEFAULT 0
-    );
-    CREATE TABLE chat_message_join (
-      chat_id INTEGER NOT NULL,
-      message_id INTEGER NOT NULL,
-      message_date INTEGER,
-      PRIMARY KEY (chat_id, message_id)
-    );
-    CREATE TABLE message_attachment_join (
-      message_id INTEGER NOT NULL,
-      attachment_id INTEGER NOT NULL,
-      PRIMARY KEY (message_id, attachment_id)
-    );
-    CREATE TABLE attachment (
-      mime_type TEXT,
-      filename TEXT,
-      transfer_name TEXT
-    );
-
+    ${messageSchema}
     INSERT INTO message (
       ROWID,
       guid,
@@ -217,18 +176,22 @@ const run = async () => {
       direction: "older",
       limit: 2,
     });
-    const mergedWindow = mergeMessagePages([immediatelyOlder, latest]);
+    const params = [{ cursor: latest.olderCursor, direction: "older" }, { position: "latest" }] as const;
+    const { messages: mergedWindow, prependedMessageCount } = mergeMessagePages(
+      [immediatelyOlder, latest],
+      [...params],
+    );
     assert.deepEqual(messageIds(mergedWindow), [4, 5, 6, 7]);
     assert.equal(immediatelyOlder.oldestPredecessor?.message_id, 3);
     assert.deepEqual(latest.oldestPredecessor, groupingContext(immediatelyOlder.messages.at(-1)!));
     assert.deepEqual(immediatelyOlder.newestSuccessor, groupingContext(latest.messages[0]));
-    assert.equal(
-      getPrependedMessageCount(
-        [immediatelyOlder, latest],
-        [{ cursor: latest.olderCursor, direction: "older" }, { position: "latest" }],
-      ),
-      2,
+    assert.equal(prependedMessageCount, 2);
+    const overlap = mergeMessagePages(
+      [{ ...immediatelyOlder, messages: [...immediatelyOlder.messages, latest.messages[0]] }, latest],
+      [...params],
     );
+    assert.deepEqual(overlap.messages, mergedWindow);
+    assert.equal(overlap.prependedMessageCount, 2, "overlapping pages preserve the virtual anchor");
     const targetKey = getTranscriptItemKey(0, latest.messages[0]);
     assert.equal(getTranscriptItemKey(2, mergedWindow[2]), targetKey, "stored-message keys must survive a prepend");
     assert.equal(getLocalMessageIndex(MESSAGE_VIRTUAL_INDEX_BASE, MESSAGE_VIRTUAL_INDEX_BASE - 2), 2);
@@ -352,7 +315,4 @@ const run = async () => {
   }
 };
 
-void run().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+await run();

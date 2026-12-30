@@ -2,11 +2,10 @@ import OpenAI from "openai";
 import dbWorker from "../workers/database-worker";
 import { handleIpc } from "../ipc/ipc";
 import logger from "../utils/logger";
-import { BatchOpenAi, OPENAI_EMBEDDING_MODEL } from "./batch-utils";
+import { saveEmbeddingBatches, OPENAI_EMBEDDING_MODEL } from "./batch-utils";
 import { getEmbeddingInputs } from "./embedding-inputs";
 import { getSemanticTokenizer } from "./tokenizer";
 
-export { MAX_INPUT_TOKENS } from "./embedding-inputs";
 const PAGE_SIZE = 5_000;
 const MAX_SEMANTIC_GUIDS = 10_000;
 
@@ -44,6 +43,7 @@ export const createEmbeddings = async ({ openAiKey }: { openAiKey: string }) => 
   if (!key) {
     throw new Error("An OpenAI API key is required to create semantic-search embeddings");
   }
+  embeddingsProgress = { completedRecords: 0, status: "running", totalRecords: 0 };
   embeddingsJob = createEmbeddingsInternal(key)
     .catch((error) => {
       embeddingsProgress = { ...embeddingsProgress, status: "error" };
@@ -57,7 +57,6 @@ export const createEmbeddings = async ({ openAiKey }: { openAiKey: string }) => 
 
 const createEmbeddingsInternal = async (openAiKey: string) => {
   logger.info("Creating embeddings");
-  await dbWorker.embeddingsWorker.initialize();
   const [snapshotId, messageCount] = await Promise.all([
     dbWorker.worker.getTextIndexSnapshotId(),
     dbWorker.worker.countAllMessageTextRecords(),
@@ -84,18 +83,19 @@ const createEmbeddingsInternal = async (openAiKey: string) => {
   };
 
   const openai = new OpenAI({ apiKey: openAiKey });
-  const batchOpenai = new BatchOpenAi(openai);
   const generationId = await dbWorker.embeddingsWorker.beginSourceGeneration(snapshotId, OPENAI_EMBEDDING_MODEL);
 
   try {
-    for (let offset = 0; ; offset += PAGE_SIZE) {
+    let beforeRowId: number | undefined;
+    while (true) {
       await assertTextIndexSnapshot(snapshotId);
-      const records = await dbWorker.worker.getAllMessageTextRecords(PAGE_SIZE, offset);
+      const records = await dbWorker.worker.getAllMessageTextRecords(PAGE_SIZE, beforeRowId);
       await assertTextIndexSnapshot(snapshotId);
       if (!records.length) {
         break;
       }
 
+      beforeRowId = records[records.length - 1].rowId;
       const chunks = getEmbeddingInputs(records, await getSemanticTokenizer());
       await dbWorker.embeddingsWorker.insertEmbeddingSources(
         generationId,
@@ -109,18 +109,15 @@ const createEmbeddingsInternal = async (openAiKey: string) => {
       );
 
       const uniqueChunks = [...new Map(chunks.map((chunk) => [chunk.input, chunk])).values()];
-      const lookupStartedAt = performance.now();
       const existingText = await dbWorker.embeddingsWorker.getExistingText(
         uniqueChunks.map((chunk) => chunk.input),
         OPENAI_EMBEDDING_MODEL,
       );
-      logger.info(`Got existing text in ${performance.now() - lookupStartedAt}ms`);
       const existing = new Set(existingText);
-      await batchOpenai.addPendingVectors(uniqueChunks.filter((chunk) => !existing.has(chunk.input)));
-      // Flush each source page before advancing record-based progress. Staged
-      // mappings stay invisible until final promotion, but reported progress is
-      // always backed by durable vectors.
-      await batchOpenai.flush();
+      await saveEmbeddingBatches(
+        openai,
+        uniqueChunks.filter((chunk) => !existing.has(chunk.input)),
+      );
       await assertTextIndexSnapshot(snapshotId);
 
       embeddingsProgress = {
@@ -135,7 +132,6 @@ const createEmbeddingsInternal = async (openAiKey: string) => {
       );
     }
 
-    await batchOpenai.flush();
     await assertTextIndexSnapshot(snapshotId);
     await dbWorker.embeddingsWorker.promoteSourceGeneration(
       generationId,
@@ -169,12 +165,14 @@ interface SemanticQueryOpts {
 }
 
 export async function semanticQuery({ queryText, openAiKey, snapshotId, allowedTexts }: SemanticQueryOpts) {
-  const cachedQuery = await dbWorker.embeddingsWorker.getQueryEmbedding(queryText, OPENAI_EMBEDDING_MODEL);
-  const existingCorpusEmbedding = cachedQuery
-    ? null
-    : await dbWorker.embeddingsWorker.getEmbeddingByText(queryText, OPENAI_EMBEDDING_MODEL, snapshotId);
-  let floatEmbedding = cachedQuery?.embedding || existingCorpusEmbedding?.embedding;
-
+  if (allowedTexts && !allowedTexts.length) {
+    return [];
+  }
+  const store = dbWorker.embeddingsWorker;
+  const cached =
+    (await store.getQueryEmbedding(queryText, OPENAI_EMBEDDING_MODEL)) ??
+    (await store.getEmbeddingByText(queryText, OPENAI_EMBEDDING_MODEL, snapshotId));
+  let floatEmbedding = cached?.embedding;
   if (!floatEmbedding) {
     const startedAt = performance.now();
     const openai = new OpenAI({ apiKey: openAiKey });
@@ -184,15 +182,15 @@ export async function semanticQuery({ queryText, openAiKey, snapshotId, allowedT
     });
     logger.info(`Got embedding from OpenAI in ${performance.now() - startedAt}ms`);
     const embedding = openAiResponse.data[0]?.embedding;
-    if (!embedding) {
+    if (!embedding?.length || !embedding.every(Number.isFinite)) {
       return [];
     }
-    await dbWorker.embeddingsWorker.putQueryEmbedding(queryText, OPENAI_EMBEDDING_MODEL, embedding);
+    await store.putQueryEmbedding(queryText, OPENAI_EMBEDDING_MODEL, embedding);
     floatEmbedding = new Float32Array(embedding);
   }
 
   const startedAt = performance.now();
-  const results = await dbWorker.embeddingsWorker.calculateSimilarity(floatEmbedding, "cosine", {
+  const results = await store.calculateSimilarity(floatEmbedding, "cosine", {
     allowedTexts,
     model: OPENAI_EMBEDDING_MODEL,
     snapshotId,
@@ -201,30 +199,20 @@ export async function semanticQuery({ queryText, openAiKey, snapshotId, allowedT
   return results;
 }
 
-handleIpc("createEmbeddings", async ({ openAiKey: openAiKey }) => {
-  return await createEmbeddings({ openAiKey });
-});
-
-handleIpc("getEmbeddingsCompleted", async () => {
-  return { ...embeddingsProgress };
-});
+handleIpc("createEmbeddings", createEmbeddings);
+handleIpc("getEmbeddingsCompleted", () => embeddingsProgress);
 
 handleIpc("calculateSemanticSearchStatsEnhanced", async () => {
   const stats = await dbWorker.worker.calculateSemanticSearchStats();
   const localDb = dbWorker.embeddingsWorker;
   try {
     const snapshotId = await dbWorker.worker.getTextIndexSnapshotId();
-    await localDb.initialize();
     const count = await localDb.countCompletedMessages(snapshotId, OPENAI_EMBEDDING_MODEL);
     return { ...stats, completedAlready: count };
   } catch (error) {
     logger.error(error);
     return stats;
   }
-});
-
-handleIpc("messageCount", async () => {
-  return await dbWorker.worker.countAllMessageTextRecords();
 });
 
 handleIpc(
@@ -238,11 +226,11 @@ handleIpc(
     openAiKey?: string,
     useSemanticSearch?: boolean,
   ) => {
-    if (!searchTerm) {
+    if (!searchTerm.trim()) {
       return [];
     }
     if (!useSemanticSearch) {
-      return await dbWorker.worker.globalSearchTextBased(searchTerm, chatIds, handleIds, startDate, endDate);
+      return dbWorker.worker.globalSearchTextBased(searchTerm, chatIds, handleIds, startDate, endDate);
     }
     if (!openAiKey) {
       return [];
@@ -277,7 +265,7 @@ handleIpc(
     );
     await assertTextIndexSnapshot(snapshotId);
     logger.info(`Got ${guids.length} guids from text`);
-    return await dbWorker.worker.fullTextMessageSearchWithGuids(
+    const messages = await dbWorker.worker.fullTextMessageSearchWithGuids(
       guids,
       searchTerm,
       chatIds,
@@ -285,5 +273,7 @@ handleIpc(
       startDate,
       endDate,
     );
+    await assertTextIndexSnapshot(snapshotId);
+    return messages;
   },
 );

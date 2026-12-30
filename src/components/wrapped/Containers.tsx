@@ -1,12 +1,12 @@
 import React from "react";
 
-export const GenericValue = ({ text, number }: { text: string; number: string | bigint | number }) => {
+export const GenericValue = ({ text, number }: { text: string; number: number }) => {
   return (
     <div className="wrapped-value">
       <span className="wrapped-value-label" title={text}>
         {text}
       </span>
-      <span className="wrapped-value-count">{(number || 0).toLocaleString()}</span>
+      <span className="wrapped-value-count">{number.toLocaleString()}</span>
     </div>
   );
 };

@@ -4,9 +4,10 @@ import { createReadStream } from "node:fs";
 import { access, mkdir, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import logger from "../utils/logger";
-import { appMessagesDbCopy, messagesDb } from "../utils/constants";
+import { appMessagesDbCopy } from "../utils/constants";
+import { dropIndexTables } from "./text-index";
 
-export const databaseSidecarPaths = (databasePath: string) => [
+const databaseSidecarPaths = (databasePath: string) => [
   `${databasePath}-journal`,
   `${databasePath}-shm`,
   `${databasePath}-wal`,
@@ -65,6 +66,9 @@ const recordSnapshotSourceHash = async (snapshotPath: string) => {
     // The staged file must remain self-contained until its atomic rename.
     snapshot.pragma("journal_mode = DELETE");
     snapshot.transaction(() => {
+      // A custom import can itself be an indexed copy. Invalidate its
+      // projection before installation, while the old library is still live.
+      dropIndexTables(snapshot);
       snapshot.exec(`
         DROP TABLE IF EXISTS mimessage_snapshot_source;
         CREATE TABLE mimessage_snapshot_source (sha256 TEXT NOT NULL);
@@ -150,34 +154,27 @@ export const installDbSnapshot = async (stagedPath: string, destinationPath = ap
   logger.info("Messages database snapshot installed atomically");
 };
 
-export const stageLatestDb = (sourcePath = messagesDb, destinationPath = appMessagesDbCopy) =>
-  stageDbSnapshot(sourcePath, destinationPath);
-
 export const discardStagedDb = async (stagedPath: string) => {
   await Promise.all([stagedPath, ...databaseSidecarPaths(stagedPath)].map((filePath) => rm(filePath, { force: true })));
 };
 
-/**
- * Copies a snapshot when no database worker has the destination open.
- */
-export const copyDbAtPath = async (sourcePath: string, destinationPath = appMessagesDbCopy) => {
-  let stagedPath: string | undefined;
+/** Keep the current database available until its replacement is ready. */
+export const copyDbAtPath = async (
+  sourcePath: string,
+  destinationPath = appMessagesDbCopy,
+  beforeInstall?: () => Promise<void>,
+) => {
+  const stagedPath = await stageDbSnapshot(sourcePath, destinationPath);
   try {
-    stagedPath = await stageDbSnapshot(sourcePath, destinationPath);
     if (await isUnchangedDbSnapshot(stagedPath, destinationPath)) {
       return;
     }
+    await beforeInstall?.();
     await installDbSnapshot(stagedPath, destinationPath);
-    stagedPath = undefined;
   } finally {
-    if (stagedPath) {
-      await discardStagedDb(stagedPath);
-    }
+    await discardStagedDb(stagedPath);
   }
 };
-
-export const copyLatestDb = (sourcePath = messagesDb, destinationPath = appMessagesDbCopy) =>
-  copyDbAtPath(sourcePath, destinationPath);
 
 export const localDbExists = async (databasePath = appMessagesDbCopy) => {
   try {

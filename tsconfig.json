@@ -20,5 +20,5 @@
     "incremental": true
   },
   "exclude": ["node_modules"],
-  "include": ["electron-src/**/*.ts", "_generated/*.ts", "*.js", "scripts/*.ts", "src/types/*.d.ts"]
+  "include": ["electron-src/**/*.ts", "_generated/*.ts", "scripts/*.ts", "src/**/*.ts", "src/**/*.tsx", "*.mjs"]
 }

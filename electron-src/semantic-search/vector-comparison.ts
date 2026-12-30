@@ -1,36 +1,32 @@
-export function euclideanSimilarity(vectorA: Float32Array, vectorB: Float32Array) {
-  let sum = 0;
-  const length = vectorA.length;
-  for (let i = 0; i < length; i++) {
-    const diff = vectorA[i] - vectorB[i];
-    sum += diff * diff;
+// Higher scores always rank first. Compute the query norm just once, and
+// compare squared distances directly when using Euclidean distance.
+export function createScorer(query: Float32Array, method: "cosine" | "dot" | "euclidean") {
+  if (method === "euclidean") {
+    return (candidate: Float32Array) => {
+      let sum = 0;
+      for (let i = 0; i < query.length; i++) {
+        const difference = query[i] - candidate[i];
+        sum += difference * difference;
+      }
+      return -sum;
+    };
   }
-
-  return Math.sqrt(sum);
-}
-export function dotSimilarity(vectorA: Float32Array, vectorB: Float32Array) {
-  const dimensionality = Math.min(vectorA.length, vectorB.length);
-  let dot = 0;
-  for (let i = 0; i < dimensionality; i++) {
-    dot += vectorA[i] * vectorB[i];
-  }
-  return dot;
-}
-export function cosineSimilarity(vectorA: Float32Array, vectorB: Float32Array) {
-  const dimensionality = Math.min(vectorA.length, vectorB.length);
-  let dotAB = 0;
-  let dotA = 0;
-  let dotB = 0;
-  let dimension = 0;
-  while (dimension < dimensionality) {
-    const componentA = vectorA[dimension];
-    const componentB = vectorB[dimension];
-    dotAB += componentA * componentB;
-    dotA += componentA * componentA;
-    dotB += componentB * componentB;
-    dimension += 1;
-  }
-
-  const magnitude = Math.sqrt(dotA * dotB);
-  return magnitude === 0 ? 0 : dotAB / magnitude;
+  const cosine = method === "cosine";
+  const queryNorm = cosine ? query.reduce((sum, value) => sum + value * value, 0) : 1;
+  return (candidate: Float32Array) => {
+    let dot = 0;
+    let norm = 0;
+    for (let i = 0; i < query.length; i++) {
+      const value = candidate[i];
+      dot += query[i] * value;
+      if (cosine) {
+        norm += value * value;
+      }
+    }
+    if (!cosine) {
+      return dot;
+    }
+    const magnitude = Math.sqrt(queryNorm * norm);
+    return magnitude === 0 ? 0 : dot / magnitude;
+  };
 }

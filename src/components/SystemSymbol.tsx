@@ -1,5 +1,3 @@
-import React from "react";
-
 export type SystemSymbolName =
   | "arrow-up"
   | "arrow-up-right"
@@ -43,6 +41,7 @@ export type SystemSymbolName =
 export const SystemSymbol = ({ className, name }: { className?: string; name: SystemSymbolName }) => (
   <span
     aria-hidden="true"
-    className={["system-symbol", `system-symbol--${name}`, className].filter(Boolean).join(" ")}
+    className={className ? `system-symbol ${className}` : "system-symbol"}
+    style={{ maskImage: `url("./sf-symbols/${name}.png")` }}
   />
 );

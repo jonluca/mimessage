@@ -1,17 +1,12 @@
 import React from "react";
 import type { Handle, Message } from "../../interfaces";
 import { MessageAvatar } from "./Avatar";
-import {
-  AttachmentView,
-  getExternalHttpUrl,
-  isPluginPayloadAttachment,
-  RichLinkAttachmentView,
-} from "./AttachmentView";
+import { AttachmentView, RichLinkAttachmentView } from "./AttachmentView";
+import { getExternalHttpUrl, isPluginPayloadAttachment } from "../../utils/attachments";
+import { MessageBubbleText } from "./MessageBubbleText";
 import type { AiMessage } from "../../context";
 import dayjs from "dayjs";
-import Highlighter from "react-highlight-words";
 import { useMimessage } from "../../context";
-import { useShallow } from "zustand/react/shallow";
 import { SystemSymbol } from "../SystemSymbol";
 import type { SystemSymbolName } from "../SystemSymbol";
 
@@ -32,12 +27,6 @@ const messageTimestampFormatter = new Intl.DateTimeFormat(undefined, {
 });
 const messageWeekdayFormatter = new Intl.DateTimeFormat(undefined, { weekday: "long" });
 const messageDateFormatter = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", weekday: "short" });
-const messageReceiptTimeFormatter = new Intl.DateTimeFormat(undefined, {
-  hour: "numeric",
-  hour12: false,
-  minute: "2-digit",
-});
-
 const TAPBACK_PRESENTATION: Readonly<Record<number, { label: string; symbol?: SystemSymbolName; text?: string }>> = {
   2000: { label: "loved", symbol: "heart-fill" },
   2001: { label: "liked", symbol: "hand-thumbsup-fill" },
@@ -52,15 +41,7 @@ const MessageTapbacks = ({ handleMap, message }: { handleMap: HandleMap; message
     return null;
   }
 
-  const tapbacksByType = new Map<number, typeof message.tapbacks>();
-  for (const tapback of message.tapbacks) {
-    const matchingTapbacks = tapbacksByType.get(tapback.type);
-    if (matchingTapbacks) {
-      matchingTapbacks.push(tapback);
-    } else {
-      tapbacksByType.set(tapback.type, [tapback]);
-    }
-  }
+  const tapbacksByType = Map.groupBy(message.tapbacks, (tapback) => tapback.type);
 
   return (
     <span className="message-tapbacks">
@@ -92,40 +73,34 @@ const MessageTapbacks = ({ handleMap, message }: { handleMap: HandleMap; message
 };
 
 const getAnnouncementPresentation = (handleMap: HandleMap, message: Message) => {
-  const itemType = message?.item_type;
-  const groupActionType = message?.group_action_type;
-  const groupTitle = message?.group_title;
-  const otherHandle = message?.other_handle;
-  const handle = handleMap?.[message.handle_id!];
+  const { item_type: itemType, group_action_type: groupActionType, group_title: groupTitle } = message;
+  const handle = handleMap[message.handle_id ?? ""];
   const contact = handle?.contact;
   const name = message.is_from_me || !message.handle_id ? "You" : contact?.parsedName || handle?.id || "Someone";
+  const other = handleMap[message.other_handle ?? ""];
+  const otherName = other?.contact?.parsedName || other?.id || "someone";
   let text = "";
   let symbol: SystemSymbolName = "person-2-fill";
-  if (itemType == 1 && groupActionType == 1) {
-    const otherContact = handleMap?.[otherHandle!]?.contact;
-    const otherName = otherContact?.parsedName || handleMap?.[otherHandle!]?.id || "someone";
-    text = `${name} removed ${otherName} from the conversation.`;
-  } else if (itemType == 1 && groupActionType == 0) {
-    const otherContact = handleMap?.[otherHandle!]?.contact;
-    const otherName = otherContact?.parsedName || handleMap?.[otherHandle!]?.id || "someone";
-    text = `${name} added ${otherName} to the conversation.`;
-  } else if (itemType == 3 && (groupActionType ?? 0) > 0) {
+  if (itemType === 1 && (groupActionType === 1 || groupActionType === 0)) {
+    text =
+      groupActionType === 1
+        ? `${name} removed ${otherName} from the conversation.`
+        : `${name} added ${otherName} to the conversation.`;
+  } else if (itemType === 3 && (groupActionType ?? 0) > 0) {
     text = `${name} changed the group photo.`;
-  } else if (itemType == 3) {
+  } else if (itemType === 3) {
     text = `${name} left the conversation.`;
-  } else if (itemType == 2 && groupTitle != null) {
+  } else if (itemType === 2 && groupTitle != null) {
     text = `${name} named the conversation “${groupTitle}”.`;
-  } else if (itemType == 6) {
+  } else if (itemType === 6) {
     symbol = "video-fill";
     text = `${name} started a FaceTime call.`;
-  } else if ((itemType == 4 || itemType == 5) && groupActionType == 0) {
+  } else if ((itemType === 4 || itemType === 5) && groupActionType === 0) {
     symbol = "location-fill";
-    const action = itemType == 4 ? "started sharing" : "stopped sharing";
+    const action = itemType === 4 ? "started sharing" : "stopped sharing";
     const isOutgoing = message.share_direction === 0 || (message.share_direction == null && name === "You");
-    const otherHandle = message.other_handle ? handleMap[message.other_handle] : null;
-    const recipientName = otherHandle?.contact?.parsedName || otherHandle?.id || "";
     text = isOutgoing
-      ? `You ${action} location with ${recipientName}.`
+      ? `You ${action} location with ${otherName}.`
       : `${contact?.parsedName || handle?.id || "Someone"} ${action} location with you.`;
   }
   if (!text) {
@@ -184,18 +159,7 @@ const ReplyOriginPreview = ({
   );
 };
 
-export const MessageBubbleText = ({ text, system }: { system?: boolean; text: string | null }) => {
-  const filter = useMimessage((state) => state.filter);
-
-  return (
-    <div className="message_part">
-      <div className={`bubble${system ? " system-message" : ""}`}>
-        {filter ? <Highlighter searchWords={[filter]} autoEscape={true} textToHighlight={text || ""} /> : text}
-      </div>
-    </div>
-  );
-};
-export const MESSAGE_DATE_DIVIDER_THRESHOLD_NANOS = 1_000_000_000 * 60 * 90;
+const MESSAGE_DATE_DIVIDER_THRESHOLD_NANOS = 1_000_000_000 * 60 * 90;
 
 type PreviousMessageContext = Pick<Message, "date"> &
   Partial<Pick<Message, "item_type" | "other_handle" | "share_direction">>;
@@ -231,7 +195,6 @@ export const MessageBubble = React.memo(function MessageBubble({
   isLastInGroup = true,
   isLastInTranscript = false,
   showTimes,
-  recalcSize,
   handleMap,
 }: {
   handleMap: HandleMap;
@@ -242,15 +205,10 @@ export const MessageBubble = React.memo(function MessageBubble({
   message: null | undefined | Message;
   previousMessage: null | undefined | PreviousMessageContext;
   showTimes: boolean;
-  recalcSize?: () => void | undefined;
 }) {
-  const { setFilter, filter, setMessageIdToBringToFocus } = useMimessage(
-    useShallow((state) => ({
-      setMessageIdToBringToFocus: state.setMessageIdToBringToFocus,
-      filter: state.filter,
-      setFilter: state.setFilter,
-    })),
-  );
+  const filter = useMimessage((state) => state.filter?.trim());
+  const openMessage = (messageId: number) =>
+    useMimessage.setState({ filter: null, messageIdToBringToFocus: messageId });
   if (!message) {
     return null;
   }
@@ -260,15 +218,11 @@ export const MessageBubble = React.memo(function MessageBubble({
 
   const isIMessage = message.service === "iMessage";
   const isAnnouncement = message.item_type !== 0;
-  const attachments = [message, ...(message.attachmentMessages || [])];
-  const hasAttachment = attachments.some(
-    (attachment) => attachment.attachment_id !== null && (attachment.filename || attachment.mime_type),
+  const dateDivider = (isAnnouncement || hasMessageDateDivider(previousMessage, message)) && message.date_obj && (
+    <time className="time-dif message-time-separator" dateTime={message.date_obj.toISOString()}>
+      {formatDateDivider(message.date_obj)}
+    </time>
   );
-  const externalUrl = getExternalHttpUrl(message.link_metadata?.originalUrl || message.text);
-  const isRichLink = Boolean(externalUrl && attachments.some(isPluginPayloadAttachment));
-  const isStandaloneLink = attachments.length === 1 && Boolean(externalUrl);
-  const hasRichContent = hasAttachment || isStandaloneLink;
-  const showDateOfMessage = hasMessageDateDivider(previousMessage, message);
   if (isAnnouncement) {
     const isDuplicateOutgoingLocationAnnouncement =
       (message.item_type === 4 || message.item_type === 5) &&
@@ -282,26 +236,25 @@ export const MessageBubble = React.memo(function MessageBubble({
     }
     return (
       <>
-        {message.date_obj ? (
-          <time className="time-dif message-time-separator" dateTime={message.date_obj.toISOString()}>
-            {formatDateDivider(message.date_obj)}
-          </time>
-        ) : null}
+        {dateDivider}
         <AnnouncementBubble handleMap={handleMap} message={message} />
       </>
     );
   }
 
-  const timeText = () => {
-    if (!message.date_obj) {
-      return null;
-    }
-    return (
-      <time className="message-inline-time" dateTime={message.date_obj.toISOString()}>
-        <span>{messageTimestampFormatter.format(message.date_obj)}</span>
-      </time>
-    );
-  };
+  const attachments = message.attachmentMessages?.length ? [message, ...message.attachmentMessages] : [message];
+  const hasAttachment = attachments.some(
+    (attachment) =>
+      attachment.attachment_id != null && (attachment.filename || attachment.mime_type || attachment.transfer_name),
+  );
+  const externalUrl = getExternalHttpUrl(message.link_metadata?.originalUrl || message.text);
+  const richLink = externalUrl && attachments.some(isPluginPayloadAttachment) ? externalUrl : null;
+  const hasRichContent = hasAttachment || (attachments.length === 1 && Boolean(externalUrl));
+  const timeText = showTimes && message.date_obj && (
+    <time className="message-inline-time" dateTime={message.date_obj.toISOString()}>
+      <span>{messageTimestampFormatter.format(message.date_obj)}</span>
+    </time>
+  );
 
   const deliveryStatus = (() => {
     if (!isFromMe || !isLastInGroup || !isLastInTranscript) {
@@ -311,7 +264,7 @@ export const MessageBubble = React.memo(function MessageBubble({
       return "Not Delivered";
     }
     if (message.date_obj_read) {
-      return `Read ${messageReceiptTimeFormatter.format(message.date_obj_read)}`;
+      return `Read ${messageTimeFormatter.format(message.date_obj_read)}`;
     }
     if (message.date_obj_delivered || message.is_delivered) {
       return "Delivered";
@@ -319,23 +272,17 @@ export const MessageBubble = React.memo(function MessageBubble({
     return null;
   })();
   const onClick = () => {
-    if (filter) {
-      // if we're currently in filter mode, lets jump to the message
-      setMessageIdToBringToFocus(message.message_id!);
-      setFilter(null);
+    if (filter && message.message_id !== null) {
+      openMessage(message.message_id);
     }
   };
   return (
     <>
-      {showDateOfMessage && message.date_obj && (
-        <time className="time-dif message-time-separator" dateTime={message.date_obj.toISOString()}>
-          {formatDateDivider(message.date_obj)}
-        </time>
-      )}
+      {dateDivider}
       <div
         onClick={onClick}
         onKeyDown={(event) => {
-          if (filter && (event.key === "Enter" || event.key === " ")) {
+          if (filter && event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
             event.preventDefault();
             onClick();
           }
@@ -350,14 +297,14 @@ export const MessageBubble = React.memo(function MessageBubble({
         data-direction={isFromMe ? "outgoing" : "incoming"}
         data-service={isIMessage ? "imessage" : "sms"}
       >
-        {showTimes && !isFromMe && timeText()}
+        {!isFromMe && timeText}
         {showAvatar && !isFromMe && (
           <div className="message-avatar-slot">
             {isLastInGroup ? <MessageAvatar contact={contact} fallback={contact?.parsedName || "?"} size={28} /> : null}
           </div>
         )}
         <div className={isFromMe ? "sentContainer" : "container"}>
-          <ReplyOriginPreview handleMap={handleMap} message={message} onOpen={setMessageIdToBringToFocus} />
+          <ReplyOriginPreview handleMap={handleMap} message={message} onOpen={openMessage} />
           {showAvatar && !isFromMe && !isGroupedMessage && (
             <div className="message-sender-name">{contact?.parsedName || ""}</div>
           )}
@@ -368,14 +315,13 @@ export const MessageBubble = React.memo(function MessageBubble({
             ].join(" ")}
           >
             {hasRichContent ? (
-              <div className="message-attachments" data-count={isRichLink ? 1 : attachments.length}>
-                {isRichLink ? (
-                  <RichLinkAttachmentView attachments={attachments} message={message} recalcSize={recalcSize} />
+              <div className="message-attachments" data-count={richLink ? 1 : attachments.length}>
+                {richLink ? (
+                  <RichLinkAttachmentView attachments={attachments} message={message} url={richLink} />
                 ) : (
                   attachments.map((attachment, index) => (
                     <AttachmentView
                       key={attachment.attachment_id ?? `${attachment.guid}-message`}
-                      recalcSize={recalcSize}
                       message={index === 0 ? attachment : { ...attachment, text: null }}
                     />
                   ))
@@ -387,7 +333,7 @@ export const MessageBubble = React.memo(function MessageBubble({
             <MessageTapbacks handleMap={handleMap} message={message} />
           </div>
         </div>
-        {showTimes && isFromMe && timeText()}
+        {isFromMe && timeText}
       </div>
       {deliveryStatus ? (
         <div

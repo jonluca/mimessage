@@ -6,7 +6,7 @@
         [
           "OS==\"mac\"",
           {
-            "sources": ["liquid_glass.mm"],
+            "sources": ["liquid_glass.mm", "options.cc"],
             "defines": ["NAPI_VERSION=8"],
             "xcode_settings": {
               "CLANG_CXX_LANGUAGE_STANDARD": "c++17",

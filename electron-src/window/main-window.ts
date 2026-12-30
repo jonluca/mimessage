@@ -1,162 +1,124 @@
-import type { BrowserWindow } from "electron";
-import { app, screen } from "electron";
-import windowStateKeeper from "electron-window-state";
-import createWindow from "./create-window";
-import { join } from "path";
-import { mainAppIconDevPng } from "../constants";
+import { app, screen, type BrowserWindow } from "electron";
 import isDev from "electron-is-dev";
-import { showErrorAlert, withRetries } from "../utils/util";
-import prepareNext from "../utils/next-helper";
+import { devToolsEnabled } from "../constants";
 import logger, { logStream } from "../utils/logger";
+import prepareNext from "../utils/next-helper";
+import { devOrigin, rendererOrigin } from "../utils/routes";
+import createWindow from "./create-window";
 
-const setupNext = async () => {
-  try {
-    await withRetries(() =>
-      prepareNext(
-        {
-          development: "../src",
-          production: join(app.getAppPath(), "src"),
-        },
-        3020,
-      ),
-    );
-  } catch (e) {
-    logger.error(`Failed to prepare next: ${e}`);
-    showErrorAlert("Error", "Failed to prepare next");
-    app.exit(-1);
-    return;
-  }
-};
-
-let setupNextPromise: Promise<void> | null = null;
+let setupNextPromise: Promise<void> | undefined;
 let mainWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
 let mainWindowBoundsBeforeSetup: Electron.Rectangle | null = null;
-const setupBaseWindowEventHandlers = (window: BrowserWindow) => {
+
+async function loadWindow(window: BrowserWindow, page: "index" | "settings") {
   window.webContents.on("console-message", (details) => {
     logStream.write(`${details.level.toUpperCase()}: ${details.message}\n`);
   });
-
-  window.on("ready-to-show", function () {
-    window!.show();
-    window!.focus();
+  window.once("ready-to-show", () => {
+    window.show();
+    window.focus();
   });
-};
+  try {
+    if (isDev) {
+      setupNextPromise ??= prepareNext().catch((error) => {
+        setupNextPromise = undefined;
+        throw error;
+      });
+      await setupNextPromise;
+    }
+    if (!window.isDestroyed()) {
+      const url = isDev ? `${devOrigin}/${page === "index" ? "" : page}` : `${rendererOrigin}/${page}.html`;
+      await window.loadURL(url);
+    }
+  } catch (error) {
+    if (!window.isDestroyed()) {
+      window.destroy();
+      throw error;
+    }
+  }
+  return window;
+}
 
-export const createMainWindow = async () => {
-  setupNextPromise ??= setupNext();
+function focusWindow(window: BrowserWindow) {
+  if (window.isMinimized()) {
+    window.restore();
+  }
+  window.show();
+  window.focus();
+  return window;
+}
 
+export async function showApp() {
+  if (process.platform === "darwin") {
+    await app.dock?.show();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    return focusWindow(mainWindow);
+  }
   const { width, height } = screen.getPrimaryDisplay().workAreaSize;
-  const nativeDefaultWidth = Math.max(930, Math.min(width, Math.round(width / 2)));
-
-  const windowState = windowStateKeeper({
-    defaultWidth: nativeDefaultWidth,
-    defaultHeight: height,
-  });
-
-  mainWindow = createWindow("main", {
-    title: "Mimessage",
+  const window = createWindow("main", {
     minWidth: 660,
     minHeight: 640,
-    x: windowState.x,
-    y: windowState.y,
-    width: windowState.width,
-    height: windowState.height,
-    icon: mainAppIconDevPng,
+    width: Math.min(width, Math.max(930, Math.round(width / 2))),
+    height,
   });
-  const window = mainWindow;
+  mainWindow = window;
   window.once("closed", () => {
     if (mainWindow === window) {
       mainWindow = null;
+      mainWindowBoundsBeforeSetup = null;
     }
   });
-
-  // mainWindow.once("ready-to-show", () => {
-  //   if (!isDev) {
-  //     mainWindow.setAlwaysOnTop(true, "floating", 1);
-  //     mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  //   }
-  // });
-
-  windowState.manage(window);
-
-  const url = isDev ? "http://localhost:3020/" : "mimessage-app://app/index.html";
-
-  setupBaseWindowEventHandlers(window);
-  await setupNextPromise;
-
-  await window.loadURL(url);
-  try {
-    if (isDev || process.argv.includes("--devTools")) {
+  await loadWindow(window, "index");
+  if (devToolsEnabled && !window.isDestroyed()) {
+    try {
       window.webContents.openDevTools({ mode: "undocked" });
+    } catch (error) {
+      logger.warn(`Error opening DevTools: ${String(error)}`);
     }
-  } catch (e) {
-    logStream.write(`Error opening devtools: ${e}\n`);
   }
-  window.show();
   return window;
-};
-
-export const getMainWindow = () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null);
+}
 
 export const setMainWindowSetupMode = (active: boolean) => {
-  const window = getMainWindow();
-  if (!window) {
+  const window = mainWindow;
+  if (!window || window.isDestroyed() || active === !!mainWindowBoundsBeforeSetup) {
     return;
   }
   if (active) {
-    mainWindowBoundsBeforeSetup ??= window.getBounds();
+    mainWindowBoundsBeforeSetup = window.getBounds();
     window.setResizable(false);
     window.setMinimumSize(600, 400);
     window.setSize(600, 400, true);
     window.center();
-    return;
-  }
-
-  const previousBounds = mainWindowBoundsBeforeSetup;
-  mainWindowBoundsBeforeSetup = null;
-  window.setResizable(true);
-  window.setMinimumSize(660, 640);
-  if (previousBounds) {
-    window.setBounds(previousBounds, true);
+  } else if (mainWindowBoundsBeforeSetup) {
+    window.setResizable(true);
+    window.setMinimumSize(660, 640);
+    window.setBounds(mainWindowBoundsBeforeSetup, true);
+    mainWindowBoundsBeforeSetup = null;
   }
 };
 
 export const showSettingsWindow = async () => {
   if (settingsWindow && !settingsWindow.isDestroyed()) {
-    if (settingsWindow.isMinimized()) {
-      settingsWindow.restore();
-    }
-    settingsWindow.show();
-    settingsWindow.focus();
-    return settingsWindow;
+    return focusWindow(settingsWindow);
   }
-
-  setupNextPromise ??= setupNext();
-  settingsWindow = createWindow("settings", {
+  const window = createWindow("settings", {
     title: "General",
     width: 600,
     height: 699,
     resizable: false,
     maximizable: false,
     fullscreenable: false,
-    transparent: true,
-    backgroundColor: "#00000000",
     vibrancy: "under-window",
     trafficLightPosition: { x: 10, y: 9 },
-    icon: mainAppIconDevPng,
   });
-  settingsWindow.setSize(600, 699, false);
-  const window = settingsWindow;
+  settingsWindow = window;
   window.once("closed", () => {
     if (settingsWindow === window) {
       settingsWindow = null;
     }
   });
-  setupBaseWindowEventHandlers(window);
-  await setupNextPromise;
-  const url = isDev ? "http://localhost:3020/settings" : "mimessage-app://app/settings.html";
-  await window.loadURL(url);
-  window.show();
-  return window;
+  return loadWindow(window, "settings");
 };

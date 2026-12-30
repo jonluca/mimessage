@@ -1,39 +1,14 @@
-import { readdir, rm } from "node:fs/promises";
+import { glob, rm } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildLiquidGlassAddon } from "./build-liquid-glass.mjs";
 
-const nodeModulesDirectory = fileURLToPath(new URL("../node_modules/", import.meta.url));
-
-export const clearElectronRebuildMetadata = async () => {
-  const packageDirectories = [];
-
-  for (const entry of await readdir(nodeModulesDirectory, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name.startsWith(".")) {
-      continue;
-    }
-
-    const entryPath = path.join(nodeModulesDirectory, entry.name);
-    if (!entry.name.startsWith("@")) {
-      packageDirectories.push(entryPath);
-      continue;
-    }
-
-    for (const scopedEntry of await readdir(entryPath, { withFileTypes: true })) {
-      if (scopedEntry.isDirectory()) {
-        packageDirectories.push(path.join(entryPath, scopedEntry.name));
-      }
-    }
+async function clearElectronRebuildMetadata() {
+  const modules = path.resolve(import.meta.dirname, "../node_modules");
+  const metadata = glob("{*,@*/*}/build/{Debug,Release}/.forge-meta", { cwd: modules });
+  for await (const file of metadata) {
+    await rm(path.join(modules, file), { force: true });
   }
-
-  await Promise.all(
-    packageDirectories.flatMap((packageDirectory) =>
-      ["Debug", "Release"].map((buildType) =>
-        rm(path.join(packageDirectory, "build", buildType, ".forge-meta"), { force: true }),
-      ),
-    ),
-  );
-};
+}
 
 export const beforeBuild = async (context) => {
   await clearElectronRebuildMetadata();
@@ -48,6 +23,6 @@ export const beforeBuild = async (context) => {
 
 export default beforeBuild;
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main) {
   await beforeBuild();
 }

@@ -1,34 +1,19 @@
-import type { Dispatch, SetStateAction } from "react";
-import React, { useRef, useState } from "react";
-import { useMimessage } from "../../context";
+import { useRef, useState } from "react";
+import { updatePreferences, useMimessage } from "../../context";
 import {
-  type EmbeddingsCreationProgress,
   useCreateSemanticEmbeddings,
   useEmbeddingsCreationProgress,
-  useMessageCount,
   useSemanticSearchStats,
 } from "../../hooks/dataHooks";
-import type { Dayjs } from "dayjs";
-import dayjs from "dayjs";
 import prettyMilliseconds from "pretty-ms";
-import { useShallow } from "zustand/react/shallow";
 import { NativeModal } from "../NativeModal";
-import { broadcastPreferences } from "../../utils/preferences";
 import { SystemSymbol } from "../SystemSymbol";
-
-const PlusIcon = () => <SystemSymbol name="plus" />;
-
-const AudioWaveIcon = () => <SystemSymbol name="waveform" />;
-
-const EmojiIcon = () => <SystemSymbol name="face-smiling" />;
-
-const SparklesIcon = () => <SystemSymbol name="sparkles" />;
 
 export const OpenAiKey = () => {
   return (
     <div className="composer-key-setup">
       <span className="composer-add-button composer-key-add-button" aria-hidden="true">
-        <PlusIcon />
+        <SystemSymbol name="plus" />
       </span>
       <div
         aria-disabled="true"
@@ -38,45 +23,36 @@ export const OpenAiKey = () => {
       >
         <span className="composer-key-placeholder">iMessage</span>
         <span className="message-composer-audio-icon" aria-hidden="true">
-          <AudioWaveIcon />
+          <SystemSymbol name="waveform" />
         </span>
       </div>
       <span className="message-composer-emoji-icon composer-key-emoji-button" aria-hidden="true">
-        <EmojiIcon />
+        <SystemSymbol name="face-smiling" />
       </span>
     </div>
   );
 };
 
 const humanReadableMinutes = (minutes: number) => {
-  if (isNaN(minutes) || minutes === 0 || minutes === Infinity) {
+  if (!Number.isFinite(minutes) || minutes <= 0) {
     return "Unknown";
   }
 
   return prettyMilliseconds(minutes * 60 * 1000, { verbose: true, secondsDecimalDigits: 0 });
 };
 
-const SemanticSearchModal = ({
-  modalOpen,
-  setModalOpen,
-}: {
-  modalOpen: boolean;
-  setModalOpen: Dispatch<SetStateAction<boolean>>;
-}) => {
-  const { openAiKey, setOpenAiKey } = useMimessage(
-    useShallow((state) => ({ openAiKey: state.openAiKey, setOpenAiKey: state.setOpenAiKey })),
-  );
+const SemanticSearchModal = ({ onClose }: { onClose: () => void }) => {
+  const openAiKey = useMimessage((state) => state.openAiKey);
   const [showStats, setShowStats] = useState(false);
-  const [startTime, setStartTime] = useState<null | Dayjs>(null);
+  const [startTime, setStartTime] = useState<null | number>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const { mutateAsync, isPending: isCreatingEmbeddings } = useCreateSemanticEmbeddings();
-  const { data: stats, isFetching } = useSemanticSearchStats(modalOpen && showStats);
-  const { data: rawProgress } = useEmbeddingsCreationProgress(modalOpen);
-
-  const { data: count } = useMessageCount();
+  const { data: stats, isFetching } = useSemanticSearchStats(showStats);
+  const { data: progress } = useEmbeddingsCreationProgress(isCreatingEmbeddings);
+  const hasProgressInEmbeddings = isCreatingEmbeddings || progress?.status === "running";
   const ref = useRef<HTMLInputElement>(null);
   const onSubmit = async () => {
-    if (isCreatingEmbeddings) {
+    if (hasProgressInEmbeddings) {
       return;
     }
     const key = ref.current?.value.trim();
@@ -85,42 +61,27 @@ const SemanticSearchModal = ({
       return;
     }
     setInlineError(null);
-    setOpenAiKey(key);
-    broadcastPreferences({ openAiKey: key });
-
-    setStartTime(dayjs());
+    updatePreferences({ openAiKey: key });
+    setStartTime(Date.now());
     try {
-      await mutateAsync({
-        openAiKey: key,
-      });
+      await mutateAsync({ openAiKey: key });
+      onClose();
     } catch (e) {
       console.error(e);
       setInlineError(e instanceof Error ? e.message : "Mimessage couldn’t create the search index.");
       setStartTime(null);
-      return;
     }
-    setStartTime(null);
-    setModalOpen(false);
   };
 
-  const progress: EmbeddingsCreationProgress = rawProgress ?? {
-    completedRecords: 0,
-    status: isCreatingEmbeddings ? "running" : "idle",
-    totalRecords: count || 0,
-  };
-  const hasProgressInEmbeddings = isCreatingEmbeddings || progress.status === "running";
-  const completed = progress.completedRecords;
-  const totalMessages = progress.totalRecords || count || 0;
-  const completedThisSession = completed;
+  const completed = progress?.completedRecords ?? 0;
+  const totalMessages = progress?.totalRecords ?? 0;
   const leftToComplete = Math.max(totalMessages - completed, 0);
-  const timeElapsed = startTime ? dayjs().diff(startTime, "seconds") / 60 : 0;
+  const timeElapsed = startTime ? (Date.now() - startTime) / 60_000 : 0;
   const timeRemaining =
-    stats && completedThisSession > 0 && timeElapsed > 0
-      ? humanReadableMinutes(leftToComplete / (completedThisSession / timeElapsed))
-      : "Unknown";
+    completed > 0 && timeElapsed > 0 ? humanReadableMinutes(leftToComplete / (completed / timeElapsed)) : "Unknown";
 
   return (
-    <NativeModal className="semantic-search-backdrop" onClose={() => setModalOpen(false)} open={modalOpen}>
+    <NativeModal className="semantic-search-backdrop" onClose={onClose}>
       <dialog
         open
         aria-busy={hasProgressInEmbeddings}
@@ -166,12 +127,13 @@ const SemanticSearchModal = ({
                   className="messages-text-field semantic-search-key-field"
                   defaultValue={openAiKey || ""}
                   id="semantic-search-api-key"
+                  maxLength={500}
                   placeholder="Enter your OpenAI API key"
                   ref={ref}
                   type="password"
                   aria-invalid={Boolean(inlineError)}
                   onChange={() => inlineError && setInlineError(null)}
-                  onKeyDown={(event: React.KeyboardEvent<HTMLInputElement>) => event.key === "Enter" && void onSubmit()}
+                  onKeyDown={(event) => event.key === "Enter" && !event.nativeEvent.isComposing && void onSubmit()}
                 />
               </label>
               <p className="semantic-search-field-note">
@@ -229,7 +191,7 @@ const SemanticSearchModal = ({
             </button>
           )}
           <span className="semantic-search-action-spacer" aria-hidden="true" />
-          <button type="button" onClick={() => setModalOpen(false)}>
+          <button type="button" onClick={onClose}>
             {hasProgressInEmbeddings ? "Continue in Background" : "Cancel"}
           </button>
           {!hasProgressInEmbeddings && (
@@ -242,21 +204,33 @@ const SemanticSearchModal = ({
     </NativeModal>
   );
 };
-export const SemanticSearchInfo = ({ label }: { label?: string }) => {
+
+export const SemanticSearchInfo = () => {
   const [modalOpen, setModalOpen] = useState(false);
+  const openSetup = async () => {
+    try {
+      if (await global.ipcRenderer.invoke("doesLocalDbCopyExist")) {
+        setModalOpen(true);
+      } else {
+        useMimessage.setState({ notice: "Import Messages before setting up semantic search." });
+      }
+    } catch {
+      useMimessage.setState({ notice: "Couldn’t check your Messages library. Try again." });
+    }
+  };
 
   return (
     <div className="semantic-search-info">
-      {modalOpen && <SemanticSearchModal modalOpen={modalOpen} setModalOpen={setModalOpen} />}
+      {modalOpen && <SemanticSearchModal onClose={() => setModalOpen(false)} />}
       <button
         type="button"
         aria-label="Set up semantic search"
-        className={`semantic-search-info-button${label ? " has-label" : ""}`}
+        className="semantic-search-info-button"
         title="Set up semantic search"
-        onClick={() => setModalOpen(true)}
+        onClick={() => void openSetup()}
       >
-        <SparklesIcon />
-        {label ? <span>{label}</span> : null}
+        <SystemSymbol name="sparkles" />
+        <span>Set Up…</span>
       </button>
     </div>
   );

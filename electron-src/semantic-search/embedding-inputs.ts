@@ -11,25 +11,33 @@ interface EmbeddingInput extends PendingEmbedding {
 
 export const getEmbeddingInputs = (
   records: { messageGuid: string; text: string }[],
-  tokenizer: Pick<GPT4Tokenizer, "encode" | "decode">,
+  tokenizer: Pick<GPT4Tokenizer, "encode" | "chunkText">,
   maxInputTokens = MAX_INPUT_TOKENS,
 ): EmbeddingInput[] => {
+  if (!Number.isSafeInteger(maxInputTokens) || maxInputTokens <= 0) {
+    throw new RangeError("maxInputTokens must be a positive safe integer");
+  }
   const chunksByText = new Map<string, PendingEmbedding[]>();
   return records.flatMap((record) => {
     let chunks = chunksByText.get(record.text);
     if (!chunks) {
-      const encoded = tokenizer.encode(record.text);
-      chunks = [];
-      if (encoded.length <= maxInputTokens) {
-        chunks.push({ input: record.text, tokenCount: encoded.length });
+      const tokenCount = tokenizer.encode(record.text).length;
+      if (tokenCount <= maxInputTokens) {
+        chunks = [{ input: record.text, tokenCount }];
       } else {
-        for (let index = 0; index < encoded.length; index += maxInputTokens) {
-          const chunk = encoded.slice(index, index + maxInputTokens);
-          chunks.push({ input: tokenizer.decode(chunk), tokenCount: chunk.length });
-        }
+        // A token can contain only part of a Unicode character's UTF-8 bytes.
+        // The tokenizer backs chunk boundaries up to preserve complete characters.
+        let textOffset = 0;
+        chunks = tokenizer.chunkText(record.text, maxInputTokens).map((chunk) => {
+          // Its UTF-8 decoder consumes a leading BOM in each chunk. Preserve
+          // that character when it was part of the original message text.
+          const input = record.text[textOffset] === "\uFEFF" ? "\uFEFF" + chunk.text : chunk.text;
+          textOffset += input.length;
+          return { input, tokenCount: chunk.bpe.length };
+        });
       }
-      // Repeated messages still need separate provenance, but only tokenize
-      // their text once per page. Release the cache when the page is complete.
+      // Repeated messages still need separate provenance, but only prepare
+      // their chunks once per page. Release the cache when the page is complete.
       chunksByText.set(record.text, chunks);
     }
     return chunks.map((chunk, chunkIndex) => ({

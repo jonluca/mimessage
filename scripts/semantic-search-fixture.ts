@@ -7,7 +7,7 @@ import { EmbeddingsDatabase, migrateEmbeddingsSchema } from "../electron-src/dat
 import { MessageTextIndex } from "../electron-src/data/text-index";
 import { getStatsForText } from "../electron-src/semantic-search/semantic-search-stats";
 import { getSemanticTokenizer } from "../electron-src/semantic-search/tokenizer";
-import { getEmbeddingInputs } from "../electron-src/semantic-search/embedding-inputs";
+import { getEmbeddingInputs, MAX_INPUT_TOKENS } from "../electron-src/semantic-search/embedding-inputs";
 
 const MODEL = "text-embedding-ada-002";
 const GUID_LIMIT = 10_000;
@@ -35,6 +35,7 @@ const run = async () => {
     { messageGuid: "unicode", text: "Hello, 世界 👋" },
   ];
   let encodedMessages = 0;
+  let chunkedMessages = 0;
   const inputs = getEmbeddingInputs(
     textRecords,
     {
@@ -42,7 +43,10 @@ const run = async () => {
         encodedMessages++;
         return tokenizer.encode(text);
       },
-      decode: (tokens) => tokenizer.decode(tokens),
+      chunkText: (text, maxTokens) => {
+        chunkedMessages++;
+        return tokenizer.chunkText(text, maxTokens);
+      },
     },
     7,
   );
@@ -64,7 +68,38 @@ const run = async () => {
       }));
     });
   assert.deepEqual(inputs, referenceInputs(textRecords, 7), "duplicate text retains every message's chunk provenance");
-  assert.equal(encodedMessages, 3, "each unique text is tokenized once per source page");
+  assert.equal(encodedMessages, 3, "each unique text is inspected once per source page");
+  assert.equal(chunkedMessages, 2, "duplicate long messages share their prepared chunks");
+
+  for (const text of [
+    "Hi" + "👋".repeat(4_000),
+    "Hi" + "界".repeat(4_000),
+    "Hi" + "世界".repeat(4_000),
+    "\uFEFFHi" + "👋".repeat(4_000),
+    " a".repeat(MAX_INPUT_TOKENS) + "\uFEFFmore text",
+  ]) {
+    const records = [
+      { messageGuid: "unicode-1", text },
+      { messageGuid: "unicode-2", text },
+    ];
+    const unicodeInputs = getEmbeddingInputs(records, tokenizer);
+    for (const { messageGuid } of records) {
+      const chunks = unicodeInputs.filter((chunk) => chunk.messageGuid === messageGuid);
+      assert.ok(chunks.length > 1, "fixture crosses the production token limit");
+      assert.equal(chunks.map((chunk) => chunk.input).join(""), text, "chunk boundaries must preserve Unicode text");
+      assert.ok(chunks.every((chunk) => chunk.tokenCount <= MAX_INPUT_TOKENS));
+      assert.ok(chunks.every((chunk) => tokenizer.encode(chunk.input).length <= MAX_INPUT_TOKENS));
+      assert.ok(chunks.every((chunk, index) => chunk.chunkIndex === index && chunk.messageText === text));
+    }
+  }
+  for (const maxTokens of [0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => getEmbeddingInputs(textRecords, tokenizer, maxTokens), RangeError);
+  }
+  assert.throws(
+    () => getEmbeddingInputs([{ messageGuid: "small-limit", text: "👋" }], tokenizer, 1),
+    RangeError,
+    "an impossible token limit must fail instead of splitting a Unicode character",
+  );
 
   if (process.argv.includes("--benchmark")) {
     const page = Array.from({ length: 5_000 }, (_, index) => ({
@@ -145,12 +180,19 @@ const run = async () => {
   const messageTextIndex = new MessageTextIndex(legacyDb);
   const filteredScope = await messageTextIndex.getMessageTextScopeForFilters({ chatIds: [2] });
   assert.deepEqual(filteredScope, { messageGuids: ["z-in-scope"], texts: ["shared full"] });
+  const firstPage = await messageTextIndex.getTextRecords(5000);
+  const secondPage = await messageTextIndex.getTextRecords(5000, firstPage.at(-1)!.rowId);
+  const lastPage = await messageTextIndex.getTextRecords(5000, secondPage.at(-1)!.rowId);
+  const ids = [...firstPage, ...secondPage, ...lastPage].map(({ rowId }) => rowId);
+  assert.deepEqual(
+    ids,
+    Array.from({ length: OUT_OF_SCOPE_DUPLICATES + 1 }, (_, i) => OUT_OF_SCOPE_DUPLICATES + 1 - i),
+  );
+  assert.deepEqual(await messageTextIndex.getTextRecords(5000, 1), []);
   await messageTextIndex.stop();
   legacyDb.close();
 
-  const database = new EmbeddingsDatabase("Semantic fixture", databasePath, async (nativeDb) => {
-    migrateEmbeddingsSchema(nativeDb);
-  });
+  const database = new EmbeddingsDatabase("Semantic fixture", databasePath, migrateEmbeddingsSchema);
 
   try {
     await database.initialize();
@@ -191,7 +233,15 @@ const run = async () => {
     const firstGenerationMessageCount = OUT_OF_SCOPE_DUPLICATES + 4;
     await database.promoteSourceGeneration(firstGeneration, "snapshot-1", MODEL, firstGenerationMessageCount);
 
+    await database.discardSourceGeneration(firstGeneration);
     assert.equal(await database.countCompletedMessages("snapshot-1", MODEL), firstGenerationMessageCount);
+    for (const method of ["cosine", "dot", "euclidean"] as const) {
+      assert.deepEqual(await database.calculateSimilarity(new Float32Array([0, 1]), method, { model: MODEL }), [
+        "beta",
+        "shared",
+        "alpha",
+      ]);
+    }
     assert.deepEqual(
       await database.calculateSimilarity(new Float32Array([1, 0]), "cosine", {
         model: MODEL,
@@ -295,6 +345,7 @@ const run = async () => {
     for (let index = 0; index < 260; index += 1) {
       await database.putQueryEmbedding(`query-${index}`, MODEL, [index, 1]);
     }
+    assert.equal(await database.getQueryEmbedding("query-0", MODEL), null);
     assert.ok(await database.getQueryEmbedding("query-259", MODEL));
 
     const incompleteGeneration = await database.beginSourceGeneration("snapshot-2", MODEL);
@@ -337,7 +388,4 @@ const run = async () => {
   }
 };
 
-void run().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+await run();

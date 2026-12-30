@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { serialize } from "node:v8";
 import SqliteDb from "better-sqlite3";
+import { chatSchema, messageSchema } from "./message-fixture-schema";
 import { SQLDatabase } from "../electron-src/data/database";
 
 const run = async () => {
@@ -11,61 +12,14 @@ const run = async () => {
   const databasePath = path.join(directory, "messages.sqlite");
   const fixture = new SqliteDb(databasePath);
   fixture.exec(`
-    CREATE TABLE message (
-      guid TEXT NOT NULL,
-      attributedBody BLOB,
-      balloon_bundle_id TEXT,
-      date INTEGER,
-      date_delivered INTEGER,
-      date_read INTEGER,
-      group_action_type INTEGER DEFAULT 0,
-      group_title TEXT,
-      other_handle INTEGER DEFAULT 0,
-      handle_id INTEGER,
-      is_from_me INTEGER DEFAULT 0,
-      is_delivered INTEGER DEFAULT 0,
-      is_read INTEGER DEFAULT 1,
-      is_spam INTEGER DEFAULT 0,
-      item_type INTEGER DEFAULT 0,
-      error INTEGER DEFAULT 0,
-      payload_data BLOB,
-      share_direction INTEGER,
-      service TEXT,
-      text TEXT,
-      thread_originator_guid TEXT,
-      thread_originator_part TEXT,
-      type INTEGER DEFAULT 0,
-      associated_message_type INTEGER DEFAULT 0
-    );
-    CREATE TABLE chat_message_join (
-      chat_id INTEGER NOT NULL,
-      message_id INTEGER NOT NULL,
-      message_date INTEGER,
-      PRIMARY KEY (chat_id, message_id)
-    );
-    CREATE TABLE message_attachment_join (
-      message_id INTEGER NOT NULL,
-      attachment_id INTEGER NOT NULL,
-      PRIMARY KEY (message_id, attachment_id)
-    );
-    CREATE TABLE attachment (
-      mime_type TEXT,
-      filename TEXT,
-      transfer_name TEXT
-    );
-    CREATE TABLE chat (
-      guid TEXT,
-      chat_identifier TEXT,
-      display_name TEXT,
-      is_blackholed INTEGER DEFAULT 0,
-      is_filtered INTEGER DEFAULT 0,
-      last_read_message_timestamp INTEGER
-    );
-    CREATE TABLE handle (id TEXT);
-    CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+    ${messageSchema}
+    ALTER TABLE message ADD COLUMN is_spam INTEGER DEFAULT 0;
+    ALTER TABLE message ADD COLUMN associated_message_guid TEXT;
+    ${chatSchema}
     INSERT INTO chat (ROWID, guid, display_name) VALUES
       (1, 'chat-1', 'One'), (2, 'chat-2', 'Two'), (3, 'chat-3', 'Three'), (4, 'chat-4', 'Bulk'),
-      (5, 'chat-5', 'Tied dates'), (6, 'chat-6', 'Empty'), (7, 'chat-7', 'Undated');
+      (5, 'chat-5', 'Tied dates'), (6, 'chat-6', 'Empty'), (7, 'chat-7', 'Undated'),
+      (8, 'chat-8', 'Precise dates'), (9, 'chat-9', 'Date boundary');
     INSERT INTO handle (ROWID, id) VALUES (10, 'first@example.com'), (11, 'second@example.com');
     INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (1, 10), (2, 10), (2, 11);
 
@@ -79,7 +33,7 @@ const run = async () => {
       (7, 'guid-7', 500, 12, 'earlier tied message', 'iMessage'),
       (8, 'guid-8', 500, 12, 'latest tied message', 'iMessage'),
       (9, 'guid-9', NULL, 12, 'undated message', 'iMessage');
-    UPDATE message SET attributedBody = X'1234', payload_data = X'ABCD' WHERE ROWID IN (2, 3);
+    UPDATE message SET attributedBody = X'1234', payload_data = X'ABCD' WHERE ROWID IN (2, 3, 4);
     UPDATE message SET thread_originator_guid = 'guid-2', thread_originator_part = '0:0:0' WHERE ROWID = 5;
     INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES
       (1, 1, NULL), (1, 2, 100), (1, 3, 100), (1, 4, 200),
@@ -89,6 +43,14 @@ const run = async () => {
       (22, 'image/jpeg', '/tmp/b.jpg', 'b.jpg'),
       (23, 'image/png', '/tmp/c.png', 'c.png');
     INSERT INTO message_attachment_join (message_id, attachment_id) VALUES (3, 21), (3, 22), (4, 23);
+    INSERT INTO message (
+      ROWID, guid, date, handle_id, text, associated_message_type, associated_message_guid
+    ) VALUES
+      (20, 'reaction-added', 101, 10, 'Liked beta', 2001, 'p:0/guid-3'),
+      (21, 'reaction-removed', 102, 10, 'Removed like', 3001, 'p:0/guid-3'),
+      (22, 'reaction-retained', 103, 11, 'Loved beta', 2000, 'bp:guid-3');
+    INSERT INTO chat_message_join (chat_id, message_id, message_date)
+    SELECT 1, ROWID, date FROM message WHERE ROWID BETWEEN 20 AND 22;
 
     WITH RECURSIVE ids(id) AS (
       SELECT 1000
@@ -99,6 +61,15 @@ const run = async () => {
     SELECT id, 'bulk-' || id, id * 1000, 20, 'bulk fixture', 'iMessage' FROM ids;
     INSERT INTO chat_message_join (chat_id, message_id, message_date)
     SELECT 4, ROWID, date FROM message WHERE ROWID BETWEEN 1000 AND 1204;
+
+    INSERT INTO message (ROWID, guid, date, handle_id, text, service) VALUES
+      (1300, 'precision-newer', 800000000000000101, 30, 'Precise newer', 'iMessage'),
+      (1301, 'precision-older', 800000000000000100, 30, 'Precise older', 'iMessage'),
+      (1302, 'start-boundary', 0, 31, 'midnight boundary', 'iMessage');
+    INSERT INTO chat_message_join (chat_id, message_id, message_date)
+    SELECT CASE WHEN ROWID = 1302 THEN 9 ELSE 8 END, ROWID, date FROM message WHERE ROWID >= 1300;
+    UPDATE chat_message_join SET message_date = 123 WHERE message_id = 1001;
+    CREATE INDEX chat_message_date ON chat_message_join (chat_id, message_date DESC, message_id DESC);
   `);
   // Synthetic binary plists exercise the decoded values that the renderer
   // needs after their original attributed-body and rich-link blobs are removed.
@@ -131,7 +102,7 @@ const run = async () => {
     const chats = await database.getChatList();
     assert.deepEqual(
       chats.map((chat) => chat.chat_id),
-      [4, 5, 3, 2, 1, 7],
+      [8, 4, 5, 3, 2, 1, 9, 7],
       "chat previews must include each nonempty chat once, ordered by its latest message",
     );
     assert.equal(chats.find((chat) => chat.chat_id === 5)?.text, "latest tied message");
@@ -146,6 +117,22 @@ const run = async () => {
       ["first@example.com", "second@example.com"],
     );
 
+    assert.equal((await database.getEarliestMessageDate()).toISOString(), "2001-01-01T00:00:00.000Z");
+    assert.deepEqual(await database.globalSearchTextBased(" "), []);
+    assert.deepEqual(await database.globalSearchTextBased("A++"), [], "literal punctuation cannot broaden a query");
+    assert.deepEqual(await database.globalSearchTextBased("%"), [], "SQL wildcards are literal");
+    const filenameHits = await database.globalSearchTextBased("b.jpg", [1]);
+    assert.deepEqual(
+      filenameHits.map((message) => message.message_id),
+      [3],
+    );
+    assert.equal(filenameHits[0].attachmentMessages?.[0].filename, "/tmp/b.jpg");
+    assert.deepEqual(
+      await database.globalSearchTextBased("b.jpg", [2]),
+      [],
+      "attachment search respects the chat scope",
+    );
+
     const latest = await database.getMessagesPage([1, 2], { limit: 2 });
     assert.deepEqual(
       latest.messages.map((message) => message.message_id),
@@ -158,6 +145,11 @@ const run = async () => {
     assert.equal(latest.newestSuccessor, null);
     assert.equal(latest.messages.filter((message) => message.message_id === 4).length, 1);
     assert.equal(latest.messages[0].attachmentMessages, undefined);
+    assert.equal(
+      latest.messages[0].text,
+      "gamma shared chat",
+      "a damaged attachment body must not erase the original text",
+    );
     assert.deepEqual(latest.messages[1].reply_origin, {
       attachmentLabel: null,
       guid: "guid-2",
@@ -186,6 +178,13 @@ const run = async () => {
     assert.equal("attributedBody" in older.messages[1].attachmentMessages![0], false);
     assert.equal("payload_data" in older.messages[1].attachmentMessages![0], false);
 
+    const ranked = await database.fullTextMessageSearchWithGuids(["guid-5", "guid-3", "guid-5", "guid-1"], "");
+    assert.deepEqual(
+      ranked.map(({ message_id }) => message_id),
+      [5, 3, 1],
+      "the first occurrence defines result rank",
+    );
+    assert.equal(ranked[1].attachmentMessages?.[0].attachment_id, 22);
     const globalResults = await database.fullTextMessageSearchWithGuids(["guid-2", "guid-3", "guid-5"], "fixture");
     assert.deepEqual(
       globalResults.map((message) => message.message_id),
@@ -203,6 +202,14 @@ const run = async () => {
     assert.equal(globalResults[1].text, "beta with files");
     assert.equal(globalAttachment.text, "beta with files");
     assert.equal(globalAttachment.filename, "/tmp/b.jpg");
+    assert.deepEqual(globalResults[1].tapbacks, [
+      { handle_id: 11, is_from_me: false, reaction_guid: "reaction-retained", type: 2000 },
+    ]);
+    assert.deepEqual(
+      await database.fullTextMessageSearchWithGuids(["reaction-added", "reaction-removed", "reaction-retained"], ""),
+      [],
+      "tapbacks remain metadata on their target instead of becoming standalone search results",
+    );
     assert.deepEqual(globalResults[2].link_metadata, {
       iconAttachmentIndex: 0,
       imageAttachmentIndex: 1,
@@ -212,6 +219,17 @@ const run = async () => {
     });
     assert.deepEqual(globalResults[2].reply_origin, latest.messages[1].reply_origin);
     assert.ok(globalResults[2].date_obj instanceof Date);
+
+    for (const chatIds of [undefined, [1, 2], [2]]) {
+      const sharedResults = await database.fullTextMessageSearchWithGuids(["guid-4"], "gamma", chatIds);
+      assert.equal(sharedResults.length, 1);
+      assert.deepEqual(
+        [sharedResults[0], ...(sharedResults[0].attachmentMessages ?? [])].map((message) => message.attachment_id),
+        [23],
+        "global search must not duplicate attachments for a message shared between chats",
+      );
+      assert.equal(sharedResults[0].chat_id, chatIds?.[0] ?? 1);
+    }
 
     const mergedExport = await database.getMessagesForChatId([1, 2]);
     assert.deepEqual(
@@ -233,6 +251,51 @@ const run = async () => {
     );
     assert.ok(Buffer.isBuffer(mergedExport[1].attributedBody), "exports retain original message blobs");
 
+    const staleDates = await database.getMessagesPage(4, { position: "oldest", limit: 1 });
+    assert.equal(staleDates.messages[0].message_id, 1000, "an inconsistent join date cannot reorder the transcript");
+    const precisePage = await database.getMessagesPage([8, 9], { limit: 1 });
+    assert.equal(precisePage.messages[0].message_id, 1300);
+    assert.equal(precisePage.olderCursor?.date, "800000000000000101");
+    const previousPage = await database.getMessagesPage([8, 9], { cursor: precisePage.olderCursor, limit: 1 });
+    assert.equal(previousPage.messages[0].message_id, 1301, "merged seeks preserve one-nanosecond differences");
+
+    const preciseExport = await database.getMessagesForChatId(8);
+    assert.deepEqual(
+      preciseExport.map((message) => message.message_id),
+      [1301, 1300],
+      "exports must order exact SQLite timestamps before nanosecond values lose precision in JavaScript",
+    );
+
+    const midnight = new Date("2001-01-01T00:00:00.000Z");
+    const boundaryScope = await database.getMessageTextScopeForFilters([9], undefined, midnight, midnight);
+    assert.deepEqual(boundaryScope, { messageGuids: ["start-boundary"], texts: ["midnight boundary"] });
+    const boundarySearch = await database.fullTextMessageSearchWithGuids(
+      ["start-boundary"],
+      "boundary",
+      [9],
+      undefined,
+      midnight,
+      midnight,
+    );
+    assert.deepEqual(
+      boundarySearch.map((message) => message.message_id),
+      [1302],
+      "date-filtered search includes messages exactly at its start boundary",
+    );
+
+    assert.equal(boundarySearch[0].date_obj?.getTime(), midnight.getTime());
+    for (const [anchorMessageId, expected] of [
+      [1, [1, 2, 3, 4]],
+      [5, [2, 3, 4, 5]],
+    ] as const) {
+      const centered = await database.getMessagesPage([1, 2], { anchorMessageId, limit: 4 });
+      assert.deepEqual(
+        centered.messages.map((row) => row.message_id),
+        expected,
+      );
+      assert.equal(centered.hasOlder, anchorMessageId === 5);
+      assert.equal(centered.hasNewer, anchorMessageId === 1);
+    }
     const attachmentBoundary = await database.getMessagesPage(1, { anchorMessageId: 3, limit: 1 });
     assert.deepEqual(
       attachmentBoundary.messages.map((message) => message.message_id),
@@ -294,7 +357,9 @@ const run = async () => {
 
     const clamped = await database.getMessagesPage(4, { limit: 10_000 });
     assert.equal(clamped.messages.length, 200);
-    await assert.rejects(database.getMessagesPage(1, { limit: 0 }), /Invalid result limit/);
+    for (const limit of [0, 0.1, -1, NaN, Infinity]) {
+      await assert.rejects(database.getMessagesPage(1, { limit }), /Invalid result limit/);
+    }
     await assert.rejects(
       database.getMessagesPage(1, { cursor: { date: "not-a-date", messageId: 2 } }),
       /Invalid message page cursor/,
@@ -321,7 +386,4 @@ const run = async () => {
   }
 };
 
-void run().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+await run();

@@ -62,7 +62,7 @@ export class RegexSearchTimeoutError extends Error {
 }
 
 const normalizePositiveInteger = (value: number | undefined, fallback: number) =>
-  typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+  value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : fallback;
 
 export const searchRegexRowsInWorker = (
   query: string,
@@ -108,37 +108,27 @@ export const searchRegexRowsInWorker = (
     let batchTimer: NodeJS.Timeout | undefined;
     let currentRequestId = 0;
     let settled = false;
-    const matches: string[] = [];
-    const seenGuids = new Set<string>();
+    const matches = new Set<string>();
 
-    const cleanup = () => {
-      if (batchTimer) {
-        clearTimeout(batchTimer);
+    const finish = (error?: Error) => {
+      if (settled) {
+        return;
       }
+      settled = true;
+      clearTimeout(batchTimer);
       clearTimeout(totalTimer);
       options.signal?.removeEventListener("abort", handleAbort);
       closeRows();
       void worker.terminate().catch(() => undefined);
-    };
-    const succeed = () => {
-      if (settled) {
-        return;
+      if (error) {
+        reject(error);
+      } else {
+        resolve([...matches]);
       }
-      settled = true;
-      cleanup();
-      resolve(matches);
     };
-    const fail = (error: Error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-    const handleAbort = () => fail(new RegexSearchCancelledError("Regular expression search was cancelled"));
+    const handleAbort = () => finish(new RegexSearchCancelledError("Regular expression search was cancelled"));
     const handleTimeout = () =>
-      fail(new RegexSearchTimeoutError("Regular expression search timed out. Try a narrower pattern."));
+      finish(new RegexSearchTimeoutError("Regular expression search timed out. Try a narrower pattern."));
     const totalTimer = setTimeout(handleTimeout, totalTimeoutMs);
 
     const sendNextBatch = () => {
@@ -152,11 +142,11 @@ export const searchRegexRowsInWorker = (
           batch.push(next.value);
         }
       } catch (error) {
-        fail(new Error("Unable to read regular expression search candidates", { cause: error }));
+        finish(new Error("Unable to read regular expression search candidates", { cause: error }));
         return;
       }
       if (!batch.length) {
-        succeed();
+        finish();
         return;
       }
 
@@ -165,7 +155,7 @@ export const searchRegexRowsInWorker = (
       try {
         worker.postMessage({ requestId: currentRequestId, rows: batch, type: "batch" });
       } catch (error) {
-        fail(new Error("Unable to send regular expression search candidates", { cause: error }));
+        finish(new Error("Unable to send regular expression search candidates", { cause: error }));
       }
     };
 
@@ -175,7 +165,7 @@ export const searchRegexRowsInWorker = (
         return;
       }
       if (message.type === "invalid") {
-        fail(new Error("Invalid regular expression"));
+        finish(new Error("Invalid regular expression"));
         return;
       }
       if (message.type === "ready") {
@@ -183,31 +173,23 @@ export const searchRegexRowsInWorker = (
         return;
       }
       if (message.type !== "matches" || message.requestId !== currentRequestId || !message.matches) {
-        fail(new Error("Invalid regular expression search worker response"));
+        finish(new Error("Invalid regular expression search worker response"));
         return;
       }
 
-      if (batchTimer) {
-        clearTimeout(batchTimer);
-        batchTimer = undefined;
-      }
+      clearTimeout(batchTimer);
       for (const guid of message.matches) {
-        if (!seenGuids.has(guid)) {
-          seenGuids.add(guid);
-          matches.push(guid);
-          if (matches.length >= limit) {
-            succeed();
-            return;
-          }
+        matches.add(guid);
+        if (matches.size >= limit) {
+          finish();
+          return;
         }
       }
       sendNextBatch();
     });
-    worker.once("error", (error) => fail(new Error("Regular expression search worker failed", { cause: error })));
+    worker.once("error", (error) => finish(new Error("Regular expression search worker failed", { cause: error })));
     worker.once("exit", (code) => {
-      if (!settled) {
-        fail(new Error(`Regular expression search worker exited unexpectedly (${code})`));
-      }
+      finish(new Error(`Regular expression search worker exited unexpectedly (${code})`));
     });
     if (options.signal?.aborted) {
       handleAbort();
@@ -216,7 +198,7 @@ export const searchRegexRowsInWorker = (
     try {
       worker.postMessage({ query, type: "initialize" });
     } catch (error) {
-      fail(new Error("Unable to initialize regular expression search worker", { cause: error }));
+      finish(new Error("Unable to initialize regular expression search worker", { cause: error }));
     }
   });
 };

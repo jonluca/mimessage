@@ -1,71 +1,27 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMimessage } from "../../context";
-import { useShallow } from "zustand/react/shallow";
-import { debounce } from "lodash-es";
 import { SystemSymbol } from "../SystemSymbol";
-export const SEARCH_BAR_HEIGHT = 36;
 
-const SearchIcon = () => <SystemSymbol className="conversation-search-icon" name="magnifyingglass" />;
-
-const CloseIcon = () => <SystemSymbol name="xmark-circle-fill" />;
+const clearSearch = () => useMimessage.setState({ search: null, globalSearch: null, selectedSearchMessageId: null });
 
 export const SearchBar = () => {
-  const { search, setGlobalSearch, setSearch, setSelectedSearchMessageId, useSemanticSearch } = useMimessage(
-    useShallow((state) => ({
-      search: state.search,
-      setGlobalSearch: state.setGlobalSearch,
-      setSearch: state.setSearch,
-      setSelectedSearchMessageId: state.setSelectedSearchMessageId,
-      useSemanticSearch: state.useSemanticSearch,
-    })),
-  );
-  const value = search || "";
-  const previousSemanticMode = useRef(useSemanticSearch);
-  const updateSearch = useMemo(
-    () =>
-      debounce((nextValue: string) => {
-        const normalizedValue = nextValue.trim() ? nextValue : null;
-        setGlobalSearch(normalizedValue);
-      }, 200),
-    [setGlobalSearch],
-  );
+  const value = useMimessage((state) => state.search || "");
+  const committed = useMimessage((state) => state.globalSearch);
+  const semantic = useMimessage((state) => state.useSemanticSearch);
+  const query = value.trim() || null;
 
-  useEffect(() => () => updateSearch.cancel(), [updateSearch]);
   useEffect(() => {
-    if (!search) {
-      updateSearch.cancel();
-    }
-  }, [search, updateSearch]);
-  useEffect(() => {
-    const wasSemantic = previousSemanticMode.current;
-    previousSemanticMode.current = useSemanticSearch;
-    if (wasSemantic === useSemanticSearch) {
+    if (semantic || query === committed) {
       return;
     }
-    updateSearch.cancel();
-    if (wasSemantic && !useSemanticSearch) {
-      setGlobalSearch(search?.trim() ? search : null);
-    }
-  }, [search, setGlobalSearch, updateSearch, useSemanticSearch]);
-
-  const clearSearch = () => {
-    updateSearch.cancel();
-    setSearch(null);
-    setGlobalSearch(null);
-    setSelectedSearchMessageId(null);
-  };
-
-  const commitSearch = () => {
-    updateSearch.cancel();
-    const normalizedValue = value.trim() ? value : null;
-    setSearch(normalizedValue);
-    setGlobalSearch(normalizedValue);
-  };
+    const timer = setTimeout(() => useMimessage.setState({ globalSearch: query }), 200);
+    return () => clearTimeout(timer);
+  }, [committed, query, semantic]);
 
   return (
-    <search className="conversation-search-wrap" style={{ height: SEARCH_BAR_HEIGHT }}>
-      <div className="conversation-search" style={{ height: SEARCH_BAR_HEIGHT }}>
-        <SearchIcon />
+    <search className="conversation-search-wrap">
+      <div className="conversation-search">
+        <SystemSymbol className="conversation-search-icon" name="magnifyingglass" />
         <input
           className="conversation-search-input"
           value={value}
@@ -74,20 +30,17 @@ export const SearchBar = () => {
           autoComplete="off"
           spellCheck={false}
           onChange={(event) => {
-            const nextValue = event.currentTarget.value;
-            const normalizedValue = nextValue.trim() ? nextValue : null;
-            setSearch(normalizedValue);
-            setSelectedSearchMessageId(null);
-            if (!useSemanticSearch) {
-              if (normalizedValue) {
-                updateSearch(nextValue);
-              } else {
-                updateSearch.cancel();
-                setGlobalSearch(null);
-              }
+            const search = event.currentTarget.value;
+            if (search.trim()) {
+              useMimessage.setState({ search, selectedSearchMessageId: null });
+            } else {
+              clearSearch();
             }
           }}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) {
+              return;
+            }
             if (event.key === "ArrowDown") {
               const firstResult = document.querySelector<HTMLElement>(
                 ".sidebar-search-results [data-search-result]:not(:disabled)",
@@ -98,9 +51,10 @@ export const SearchBar = () => {
               }
             }
             if (event.key === "Enter") {
-              commitSearch();
+              useMimessage.setState({ globalSearch: query });
             }
             if (event.key === "Escape") {
+              event.preventDefault();
               clearSearch();
             }
           }}
@@ -108,7 +62,7 @@ export const SearchBar = () => {
         />
         {value ? (
           <button type="button" className="conversation-search-clear" aria-label="Clear search" onClick={clearSearch}>
-            <CloseIcon />
+            <SystemSymbol name="xmark-circle-fill" />
           </button>
         ) : null}
       </div>
@@ -117,25 +71,22 @@ export const SearchBar = () => {
 };
 
 export const Filter = () => {
-  const { filter, setFilter } = useMimessage(
-    useShallow((state) => ({
-      filter: state.filter,
-      setFilter: state.setFilter,
-    })),
-  );
+  const filter = useMimessage((state) => state.filter);
+  const setFilter = useMimessage((state) => state.setFilter);
+  const regexSearch = useMimessage((state) => state.regexSearch);
   const [value, setValue] = useState(filter || "");
-  const updateFilter = useMemo(() => debounce((nextValue: string) => setFilter(nextValue), 350), [setFilter]);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   useEffect(() => {
-    updateFilter.cancel();
     setValue(filter || "");
-  }, [filter, updateFilter]);
-  useEffect(() => () => updateFilter.cancel(), [updateFilter]);
+    return () => clearTimeout(timer.current);
+  }, [filter]);
 
   return (
     <div className="thread-search-wrap">
       <input
         className="thread-search-input"
+        autoFocus
         value={value}
         aria-label="Filter this conversation"
         type="search"
@@ -144,10 +95,27 @@ export const Filter = () => {
         onChange={(event) => {
           const nextValue = event.currentTarget.value;
           setValue(nextValue);
-          updateFilter(nextValue);
+          clearTimeout(timer.current);
+          timer.current = setTimeout(() => setFilter(nextValue || null), 350);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && !event.nativeEvent.isComposing && value) {
+            event.preventDefault();
+            clearTimeout(timer.current);
+            setValue("");
+            setFilter(null);
+          }
         }}
         placeholder="Filter this conversation"
       />
+      <label title="Match a regular expression">
+        <input
+          type="checkbox"
+          checked={regexSearch}
+          onChange={(event) => useMimessage.setState({ regexSearch: event.currentTarget.checked })}
+        />
+        Regex
+      </label>
     </div>
   );
 };

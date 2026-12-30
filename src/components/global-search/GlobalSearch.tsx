@@ -1,11 +1,19 @@
 import React, { useMemo, useState } from "react";
 import Highlighter from "react-highlight-words";
 import { useShallow } from "zustand/react/shallow";
-import { useMimessage } from "../../context";
-import { useChatMap, useGlobalSearch, useHandleMap, useHomeDir } from "../../hooks/dataHooks";
+import { selectSearchResult, useMimessage } from "../../context";
+import { useChatMap, useGlobalSearch, useHandleMap } from "../../hooks/dataHooks";
 import type { Chat, GlobalSearchResult, Handle } from "../../interfaces";
 import { MessageAvatar } from "../message/Avatar";
-import { SystemSymbol, type SystemSymbolName } from "../SystemSymbol";
+import { SystemSymbol } from "../SystemSymbol";
+import {
+  attachmentUrl,
+  getExternalHttpUrl,
+  getFileExtension,
+  getFileLabel,
+  isImageFile,
+  isVideoFile,
+} from "../../utils/attachments";
 
 const CONVERSATION_LIMIT = 4;
 const COLLAPSED_MESSAGE_LIMIT = 3;
@@ -14,7 +22,6 @@ const COLLAPSED_PHOTO_LIMIT = 9;
 const COLLAPSED_DOCUMENT_LIMIT = 3;
 const SEARCH_PAGE_SIZE = 100;
 
-const PHOTO_EXTENSIONS = new Set(["gif", "heic", "heif", "jpeg", "jpg", "mov", "mp4", "png", "tiff", "webp"]);
 const DOCUMENT_EXTENSIONS = new Set([
   "csv",
   "doc",
@@ -39,7 +46,7 @@ interface AttachmentHit {
 
 interface LinkHit {
   parent: GlobalSearchResult;
-  url: string;
+  url: URL;
 }
 
 const EMPTY_SEARCH_RESULTS: GlobalSearchResult[] = [];
@@ -56,17 +63,7 @@ const SearchMatch = ({ query, semantic, text }: { query: string; semantic: boole
   />
 );
 
-const getFileLabel = (attachment: GlobalSearchResult) => {
-  const candidate = attachment.transfer_name || attachment.filename || "Attachment";
-  return candidate.split("/").filter(Boolean).at(-1) || candidate;
-};
-
-const getFileExtension = (attachment: GlobalSearchResult) =>
-  getFileLabel(attachment).split(".").at(-1)?.toLocaleLowerCase() || "";
-
-const isPhotoAttachment = (attachment: GlobalSearchResult) =>
-  Boolean(attachment.mime_type?.startsWith("image/") || attachment.mime_type?.startsWith("video/")) ||
-  PHOTO_EXTENSIONS.has(getFileExtension(attachment));
+const isPhotoAttachment = (attachment: GlobalSearchResult) => isImageFile(attachment) || isVideoFile(attachment);
 
 const isDocumentAttachment = (attachment: GlobalSearchResult) =>
   Boolean(
@@ -85,17 +82,12 @@ const extractHttpUrls = (text: string | null) => {
   const candidates = text.match(/https?:\/\/[^\s]+/giu) || [];
   return candidates.flatMap((candidate) => {
     const trimmed = candidate.replace(/[),.!?;:'"\]}]+$/u, "");
-    try {
-      const url = new URL(trimmed);
-      return url.protocol === "http:" || url.protocol === "https:" ? [url.toString()] : [];
-    } catch {
-      return [];
-    }
+    const url = getExternalHttpUrl(trimmed);
+    return url ? [url] : [];
   });
 };
 
-const isLocationUrl = (value: string) => {
-  const url = new URL(value);
+const isLocationUrl = (url: URL) => {
   const hostname = url.hostname.replace(/^www\./u, "");
   return (
     hostname === "maps.apple.com" ||
@@ -105,46 +97,18 @@ const isLocationUrl = (value: string) => {
   );
 };
 
-const textMatchesQuery = (text: string | null, query: string) => {
-  const normalizedText = text?.toLocaleLowerCase() || "";
-  const terms = query.toLocaleLowerCase().trim().split(/\s+/u).filter(Boolean);
-  return terms.length > 0 && terms.every((term) => normalizedText.includes(term));
-};
-
-const encodeAssetPath = (value: string) => value.split("/").map(encodeURIComponent).join("/");
-
-const getAttachmentAssetUrl = (attachment: GlobalSearchResult, homeDir: string | undefined) => {
-  const originalPath = attachment.filename || "";
-  const absolutePath = originalPath.startsWith("~/")
-    ? homeDir
-      ? `${homeDir}${originalPath.slice(1)}`
-      : ""
-    : originalPath;
-  return absolutePath ? `mimessage-asset://${encodeAssetPath(absolutePath)}` : "";
-};
-
 const getLinkPreviewAttachment = (parent: GlobalSearchResult) =>
   ([parent, ...(parent.attachmentMessages || [])] as GlobalSearchResult[]).find(
-    (attachment) => isPhotoAttachment(attachment) && Boolean(attachment.filename),
+    (attachment) => attachment.filename && isImageFile(attachment),
   );
 
-const getLinkTitle = (parent: GlobalSearchResult, url: string) => {
+const getLinkTitle = (parent: GlobalSearchResult, hostname: string) => {
   const messageCopy = (parent.text || "")
     .replaceAll(/https?:\/\/[^\s]+/giu, " ")
     .replaceAll(/\s+/gu, " ")
     .trim();
-  return messageCopy || new URL(url).hostname.replace(/^www\./u, "");
+  return messageCopy || hostname;
 };
-
-const contentSymbolNames: Record<"document" | "link" | "video", SystemSymbolName> = {
-  document: "doc-fill",
-  link: "link",
-  video: "video",
-};
-
-const ContentIcon = ({ kind }: { kind: keyof typeof contentSymbolNames }) => (
-  <SystemSymbol name={contentSymbolNames[kind]} />
-);
 
 const resultTimeFormatter = new Intl.DateTimeFormat(undefined, {
   hour: "numeric",
@@ -257,6 +221,7 @@ const MessageResult = ({
 }) => {
   const { avatarContact, sender, title } = getResultDetails(result, chat, handleMap);
   const resultDate = result.date_obj && !Number.isNaN(result.date_obj.getTime()) ? result.date_obj : null;
+  const formattedDate = resultDate && formatResultDate(resultDate);
 
   return (
     <li className="sidebar-search-message-item">
@@ -268,7 +233,7 @@ const MessageResult = ({
         }`}
         aria-current={selected ? "true" : undefined}
         aria-label={`Open message in ${title}: ${sender}, ${result.text || "attachment"}${
-          resultDate ? `, ${formatResultDate(resultDate)}` : ""
+          resultDate ? `, ${formattedDate}` : ""
         }`}
         onClick={() => onSelect(result)}
       >
@@ -283,7 +248,7 @@ const MessageResult = ({
         <span className="sidebar-search-message-meta" aria-hidden="true">
           {resultDate ? (
             <time className="sidebar-search-message-date" dateTime={resultDate.toISOString()}>
-              {formatResultDate(resultDate)}
+              {formattedDate}
             </time>
           ) : null}
           <SystemSymbol name="chevron-right" />
@@ -294,7 +259,6 @@ const MessageResult = ({
 };
 
 type SearchSection = "messages" | "photos" | "links" | "locations" | "documents";
-type SearchPages = Partial<Record<SearchSection, number>>;
 
 const getPageIndex = (page: number, total: number) =>
   Math.min(page, Math.max(0, Math.ceil(total / SEARCH_PAGE_SIZE) - 1));
@@ -351,296 +315,66 @@ const SearchPagination = ({
   );
 };
 
-const SearchSectionHeader = ({
-  expanded,
-  hasMore,
-  id,
-  onExpand,
+const PagedResults = <T,>({
   title,
+  name,
+  items,
+  limit,
+  listClass,
+  children,
 }: {
-  expanded: boolean;
-  hasMore: boolean;
-  id: string;
-  onExpand: () => void;
   title: string;
-}) => (
-  <header className="sidebar-search-section-header">
-    <h2 className="sidebar-search-section-title" id={id}>
-      {title}
-    </h2>
-    {hasMore && !expanded ? (
-      <button type="button" className="sidebar-search-show-more" onClick={onExpand}>
-        Show More
-      </button>
-    ) : null}
-  </header>
-);
-
-const PhotoSearchSection = ({
-  chatMap,
-  page,
-  handleMap,
-  hits,
-  homeDir,
-  onPageChange,
-  onSelect,
-}: {
-  chatMap: Map<number, Chat>;
-  page: number | undefined;
-  handleMap: Record<number | string, Handle>;
-  hits: AttachmentHit[];
-  homeDir: string | undefined;
-  onPageChange: (page: number) => void;
-  onSelect: (result: GlobalSearchResult) => void;
+  name: SearchSection;
+  items: T[];
+  limit: number;
+  listClass: string;
+  children: (item: T) => React.ReactNode;
 }) => {
-  const visibleHits = getVisibleResults(hits, page, COLLAPSED_PHOTO_LIMIT);
+  const [page, setPage] = useState<number>();
+  if (!items.length) {
+    return null;
+  }
+  const titleId = `sidebar-${name}-title`;
   return (
-    <section className="sidebar-search-section sidebar-search-photos" aria-labelledby="sidebar-photos-title">
-      <SearchSectionHeader
-        expanded={page !== undefined}
-        hasMore={hits.length > COLLAPSED_PHOTO_LIMIT}
-        id="sidebar-photos-title"
-        onExpand={() => onPageChange(0)}
-        title="Photos"
-      />
-      <ul className="sidebar-search-photo-grid">
-        {visibleHits.map(({ attachment, parent }) => {
-          const label = getFileLabel(attachment);
-          const assetUrl = getAttachmentAssetUrl(attachment, homeDir);
-          const { avatarContact, title } = getResultDetails(parent, chatMap.get(parent.chat_id!), handleMap);
-          const isImage =
-            Boolean(attachment.mime_type?.startsWith("image/")) ||
-            ["gif", "heic", "heif", "jpeg", "jpg", "png", "tiff", "webp"].includes(getFileExtension(attachment));
-          return (
-            <li key={`${parent.message_id ?? parent.guid}-${attachment.attachment_id ?? label}`}>
-              <button
-                type="button"
-                data-search-result
-                className="sidebar-search-photo-button"
-                aria-label={`Open ${label} in conversation`}
-                onClick={() => onSelect(parent)}
-              >
-                <span className="sidebar-search-photo-preview">
-                  {assetUrl && isImage ? (
-                    <img src={assetUrl} alt="" decoding="async" loading="lazy" />
-                  ) : (
-                    <span className="sidebar-search-content-icon">
-                      <ContentIcon kind="video" />
-                    </span>
-                  )}
-                  {avatarContact ? (
-                    <span className="sidebar-search-photo-avatar" aria-hidden="true">
-                      <MessageAvatar contact={avatarContact} fallback={title} size={26} />
-                    </span>
-                  ) : null}
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-      <SearchPagination onPageChange={onPageChange} page={page} title="Photos" total={hits.length} />
-    </section>
-  );
-};
-
-const LinkSearchSection = ({
-  chatMap,
-  page,
-  handleMap,
-  hits,
-  homeDir,
-  onPageChange,
-  onSelect,
-  query,
-  sectionKey = "links",
-  title = "Links",
-}: {
-  chatMap: Map<number, Chat>;
-  page: number | undefined;
-  handleMap: Record<number | string, Handle>;
-  hits: LinkHit[];
-  homeDir: string | undefined;
-  onPageChange: (page: number) => void;
-  onSelect: (result: GlobalSearchResult) => void;
-  query: string;
-  sectionKey?: "links" | "locations";
-  title?: string;
-}) => {
-  const visibleHits = getVisibleResults(hits, page, COLLAPSED_LINK_LIMIT);
-  const titleId = `sidebar-${sectionKey}-title`;
-  return (
-    <section className={`sidebar-search-section sidebar-search-${sectionKey}`} aria-labelledby={titleId}>
-      <SearchSectionHeader
-        expanded={page !== undefined}
-        hasMore={hits.length > COLLAPSED_LINK_LIMIT}
-        id={titleId}
-        onExpand={() => onPageChange(0)}
-        title={title}
-      />
-      <ul className="sidebar-search-link-grid">
-        {visibleHits.map(({ parent, url }) => {
-          const hostname = new URL(url).hostname.replace(/^www\./u, "");
-          const title = getLinkTitle(parent, url);
-          const previewAttachment = getLinkPreviewAttachment(parent);
-          const previewUrl = previewAttachment ? getAttachmentAssetUrl(previewAttachment, homeDir) : "";
-          const { avatarContact, title: conversationTitle } = getResultDetails(
-            parent,
-            chatMap.get(parent.chat_id!),
-            handleMap,
-          );
-          return (
-            <li key={`${parent.message_id ?? parent.guid}-${url}`}>
-              <button
-                type="button"
-                data-search-result
-                className="sidebar-search-link-button"
-                aria-label={`Open link from ${hostname} in conversation`}
-                onClick={() => onSelect(parent)}
-              >
-                <span className="sidebar-search-link-preview" aria-hidden="true">
-                  {previewUrl ? (
-                    <img src={previewUrl} alt="" decoding="async" loading="lazy" />
-                  ) : (
-                    <span className="sidebar-search-link-fallback">
-                      <ContentIcon kind="link" />
-                    </span>
-                  )}
-                  {avatarContact ? (
-                    <span className="sidebar-search-link-avatar">
-                      <MessageAvatar contact={avatarContact} fallback={conversationTitle} size={26} />
-                    </span>
-                  ) : null}
-                </span>
-                <span className="sidebar-search-link-copy">
-                  <span className="sidebar-search-link-title">
-                    <SearchMatch query={query} semantic={false} text={title} />
-                  </span>
-                  <span className="sidebar-search-link-host">
-                    <SearchMatch query={query} semantic={false} text={hostname} />
-                  </span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-      <SearchPagination onPageChange={onPageChange} page={page} title={title} total={hits.length} />
-    </section>
-  );
-};
-
-const DocumentSearchSection = ({
-  page,
-  hits,
-  onPageChange,
-  onSelect,
-  query,
-}: {
-  page: number | undefined;
-  hits: AttachmentHit[];
-  onPageChange: (page: number) => void;
-  onSelect: (result: GlobalSearchResult) => void;
-  query: string;
-}) => {
-  const visibleHits = getVisibleResults(hits, page, COLLAPSED_DOCUMENT_LIMIT);
-  return (
-    <section className="sidebar-search-section sidebar-search-documents" aria-labelledby="sidebar-documents-title">
-      <SearchSectionHeader
-        expanded={page !== undefined}
-        hasMore={hits.length > COLLAPSED_DOCUMENT_LIMIT}
-        id="sidebar-documents-title"
-        onExpand={() => onPageChange(0)}
-        title="Documents"
-      />
-      <ul className="sidebar-search-content-list">
-        {visibleHits.map(({ attachment, parent }) => {
-          const primary = getFileLabel(attachment);
-          return (
-            <li key={`${parent.message_id ?? parent.guid}-${attachment.attachment_id ?? primary}`}>
-              <button
-                type="button"
-                data-search-result
-                className="sidebar-search-content-button"
-                aria-label={`Open ${primary} in conversation`}
-                onClick={() => onSelect(parent)}
-              >
-                <span className="sidebar-search-content-icon" aria-hidden="true">
-                  <ContentIcon kind="document" />
-                </span>
-                <span className="sidebar-search-content-copy">
-                  <span className="sidebar-search-content-title">
-                    <SearchMatch query={query} semantic={false} text={primary} />
-                  </span>
-                  <span className="sidebar-search-content-subtitle">{attachment.mime_type || "Document"}</span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-      <SearchPagination onPageChange={onPageChange} page={page} title="Documents" total={hits.length} />
+    <section className={`sidebar-search-section sidebar-search-${name}`} aria-labelledby={titleId}>
+      <header className="sidebar-search-section-header">
+        <h2 className="sidebar-search-section-title" id={titleId}>
+          {title}
+        </h2>
+        {page === undefined && items.length > limit && (
+          <button type="button" className="sidebar-search-show-more" onClick={() => setPage(0)}>
+            Show More
+          </button>
+        )}
+      </header>
+      <ul className={listClass}>{getVisibleResults(items, page, limit).map(children)}</ul>
+      <SearchPagination onPageChange={setPage} page={page} title={title} total={items.length} />
     </section>
   );
 };
 
 export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] }) => {
-  const {
-    chatId,
-    globalSearch,
-    search,
-    selectedSearchMessageId,
-    setChatId,
-    setIsComposingNewMessage,
-    setMessageIdToBringToFocus,
-    setSelectedSearchMessageId,
-    useSemanticSearch,
-  } = useMimessage(
+  const { chatId, globalSearch, search, selectedSearchMessageId, useSemanticSearch } = useMimessage(
     useShallow((state) => ({
       chatId: state.chatId,
       globalSearch: state.globalSearch || "",
       search: state.search || "",
       selectedSearchMessageId: state.selectedSearchMessageId,
-      setChatId: state.setChatId,
-      setIsComposingNewMessage: state.setIsComposingNewMessage,
-      setMessageIdToBringToFocus: state.setMessageIdToBringToFocus,
-      setSelectedSearchMessageId: state.setSelectedSearchMessageId,
       useSemanticSearch: state.useSemanticSearch,
     })),
   );
-  const { data: results, isError, isLoading } = useGlobalSearch();
-  const { data: homeDir } = useHomeDir();
   const chatMap = useChatMap();
   const handleMap = useHandleMap();
   const draftQuery = search.trim();
   const committedQuery = globalSearch.trim();
+  const { data: results, isError, isLoading, refetch } = useGlobalSearch(committedQuery, useSemanticSearch);
   const queryNeedsCommit = draftQuery !== committedQuery;
   const semanticQueryNeedsCommit = useSemanticSearch && queryNeedsCommit;
 
   const queryIdentity = `${useSemanticSearch ? "semantic" : "literal"}:${committedQuery}`;
-  const [pagination, setPagination] = useState<{ query: string; pages: SearchPages }>(() => ({
-    query: queryIdentity,
-    pages: {},
-  }));
-  if (pagination.query !== queryIdentity) {
-    setPagination({ query: queryIdentity, pages: {} });
-  }
-  const pages = pagination.query === queryIdentity ? pagination.pages : {};
-  const setPage = (section: SearchSection, page: number) => {
-    setPagination((current) => ({
-      query: queryIdentity,
-      pages: { ...(current.query === queryIdentity ? current.pages : {}), [section]: page },
-    }));
-  };
-
-  const visibleConversations = useMemo(
-    () => conversations.filter((chat) => chat.chat_id !== null).slice(0, CONVERSATION_LIMIT),
-    [conversations],
-  );
+  const visibleConversations = conversations.slice(0, CONVERSATION_LIMIT);
   const rawResults = queryNeedsCommit ? EMPTY_SEARCH_RESULTS : results || EMPTY_SEARCH_RESULTS;
-  const messageResults = rawResults.filter((result) => result.text?.trim());
-  const visibleMessageResults = getVisibleResults(messageResults, pages.messages, COLLAPSED_MESSAGE_LIMIT);
-  const hasMoreMessages = pages.messages === undefined && messageResults.length > COLLAPSED_MESSAGE_LIMIT;
+  const messageResults = useMemo(() => rawResults.filter((result) => result.text?.trim()), [rawResults]);
   const { documents, links, locations, photos } = useMemo(() => {
     const categorized = {
       documents: [] as AttachmentHit[],
@@ -653,10 +387,12 @@ export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] 
     }
 
     const normalizedQuery = committedQuery.toLocaleLowerCase();
+    const terms = searchWords(normalizedQuery, false);
     const seenAttachments = new Set<string>();
     const seenLinks = new Set<string>();
     for (const parent of rawResults) {
-      const parentTextMatches = textMatchesQuery(parent.text, normalizedQuery);
+      const text = parent.text?.toLocaleLowerCase() || "";
+      const parentTextMatches = terms.every((term) => text.includes(term));
       const attachments = [parent, ...(parent.attachmentMessages || [])] as GlobalSearchResult[];
       for (const attachment of attachments) {
         if (attachment.attachment_id === null && !attachment.filename && !attachment.mime_type) {
@@ -679,7 +415,7 @@ export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] 
       }
 
       for (const url of extractHttpUrls(parent.text)) {
-        if (!parentTextMatches && !url.toLocaleLowerCase().includes(normalizedQuery)) {
+        if (!parentTextMatches && !url.href.toLocaleLowerCase().includes(normalizedQuery)) {
           continue;
         }
         const key = `${parent.message_id ?? parent.guid}-${url}`;
@@ -703,20 +439,60 @@ export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] 
     if (chat.chat_id === null) {
       return;
     }
-    setMessageIdToBringToFocus(null);
-    setSelectedSearchMessageId(null);
-    setIsComposingNewMessage(false);
-    setChatId(chat.chat_id);
+    selectSearchResult(chat.chat_id);
   };
 
   const selectMessage = (result: GlobalSearchResult) => {
     if (result.chat_id === null || result.message_id === null) {
       return;
     }
-    setSelectedSearchMessageId(result.message_id);
-    setMessageIdToBringToFocus(result.message_id);
-    setIsComposingNewMessage(false);
-    setChatId(result.chat_id);
+    selectSearchResult(result.chat_id, result.message_id);
+  };
+
+  const renderLink = ({ parent, url }: LinkHit) => {
+    const hostname = url.hostname.replace(/^www\./u, "");
+    const title = getLinkTitle(parent, hostname);
+    const previewAttachment = getLinkPreviewAttachment(parent);
+    const previewUrl = previewAttachment ? attachmentUrl(previewAttachment) : "";
+    const { avatarContact, title: conversationTitle } = getResultDetails(
+      parent,
+      chatMap.get(parent.chat_id!),
+      handleMap,
+    );
+    return (
+      <li key={`${parent.message_id ?? parent.guid}-${url}`}>
+        <button
+          type="button"
+          data-search-result
+          className="sidebar-search-link-button"
+          aria-label={`Open link from ${hostname} in conversation`}
+          onClick={() => selectMessage(parent)}
+        >
+          <span className="sidebar-search-link-preview" aria-hidden="true">
+            {previewUrl ? (
+              <img src={previewUrl} alt="" decoding="async" loading="lazy" />
+            ) : (
+              <span className="sidebar-search-link-fallback">
+                <SystemSymbol name="link" />
+              </span>
+            )}
+            {avatarContact ? (
+              <span className="sidebar-search-link-avatar">
+                <MessageAvatar contact={avatarContact} fallback={conversationTitle} size={26} />
+              </span>
+            ) : null}
+          </span>
+          <span className="sidebar-search-link-copy">
+            <span className="sidebar-search-link-title">
+              <SearchMatch query={committedQuery} semantic={false} text={title} />
+            </span>
+            <span className="sidebar-search-link-host">
+              <SearchMatch query={committedQuery} semantic={false} text={hostname} />
+            </span>
+          </span>
+        </button>
+      </li>
+    );
   };
 
   if (!draftQuery && !committedQuery) {
@@ -757,38 +533,32 @@ export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] 
         </section>
       ) : null}
 
-      {semanticQueryNeedsCommit ? (
-        <p className="sidebar-search-status" role="status">
-          Press Return to search by meaning
-        </p>
-      ) : queryNeedsCommit ? (
-        <div className="sidebar-search-loading" role="status">
-          <progress className="sidebar-search-progress" aria-label="Searching messages" />
-          <span>Searching…</span>
-        </div>
-      ) : isError ? (
-        <p className="sidebar-search-status sidebar-search-error" role="alert">
-          Search is temporarily unavailable
-        </p>
-      ) : isLoading && !rawResults.length ? (
-        <div className="sidebar-search-loading" role="status">
-          <progress className="sidebar-search-progress" aria-label="Searching messages" />
-          <span>Searching…</span>
-        </div>
-      ) : messageResults.length ? (
-        <section className="sidebar-search-section sidebar-search-messages" aria-labelledby="sidebar-messages-title">
-          <header className="sidebar-search-section-header">
-            <h2 className="sidebar-search-section-title" id="sidebar-messages-title">
-              Messages
-            </h2>
-            {hasMoreMessages ? (
-              <button type="button" className="sidebar-search-show-more" onClick={() => setPage("messages", 0)}>
-                Show More
-              </button>
-            ) : null}
-          </header>
-          <ul className="sidebar-search-message-list">
-            {visibleMessageResults.map((result) => (
+      <React.Fragment key={queryIdentity}>
+        {semanticQueryNeedsCommit ? (
+          <p className="sidebar-search-status" role="status">
+            Press Return to search by meaning
+          </p>
+        ) : queryNeedsCommit || (isLoading && !rawResults.length) ? (
+          <div className="sidebar-search-loading" role="status">
+            <progress className="sidebar-search-progress" aria-label="Searching messages" />
+            <span>Searching…</span>
+          </div>
+        ) : isError ? (
+          <p className="sidebar-search-status sidebar-search-error" role="alert">
+            Search is temporarily unavailable.{" "}
+            <button className="sidebar-search-show-more" type="button" onClick={() => void refetch()}>
+              Try Again
+            </button>
+          </p>
+        ) : (
+          <PagedResults
+            title="Messages"
+            name="messages"
+            items={messageResults}
+            limit={COLLAPSED_MESSAGE_LIMIT}
+            listClass="sidebar-search-message-list"
+          >
+            {(result) => (
               <MessageResult
                 key={result.message_id ?? result.guid}
                 chat={chatMap.get(result.chat_id!)}
@@ -799,67 +569,99 @@ export const SidebarSearchResults = ({ conversations }: { conversations: Chat[] 
                 selected={selectedSearchMessageId === result.message_id}
                 semantic={useSemanticSearch}
               />
-            ))}
-          </ul>
-          <SearchPagination
-            onPageChange={(page) => setPage("messages", page)}
-            page={pages.messages}
-            title="Messages"
-            total={messageResults.length}
-          />
-        </section>
-      ) : null}
-
-      {links.length ? (
-        <LinkSearchSection
-          chatMap={chatMap}
-          page={pages.links}
-          handleMap={handleMap}
-          hits={links}
-          homeDir={homeDir}
-          onPageChange={(page) => setPage("links", page)}
-          onSelect={selectMessage}
-          query={committedQuery}
-        />
-      ) : null}
-
-      {photos.length ? (
-        <PhotoSearchSection
-          chatMap={chatMap}
-          page={pages.photos}
-          handleMap={handleMap}
-          hits={photos}
-          homeDir={homeDir}
-          onPageChange={(page) => setPage("photos", page)}
-          onSelect={selectMessage}
-        />
-      ) : null}
-
-      {locations.length ? (
-        <LinkSearchSection
-          chatMap={chatMap}
-          page={pages.locations}
-          handleMap={handleMap}
-          hits={locations}
-          homeDir={homeDir}
-          onPageChange={(page) => setPage("locations", page)}
-          onSelect={selectMessage}
-          query={committedQuery}
-          sectionKey="locations"
+            )}
+          </PagedResults>
+        )}
+        <PagedResults
+          title="Links"
+          name="links"
+          items={links}
+          limit={COLLAPSED_LINK_LIMIT}
+          listClass="sidebar-search-link-grid"
+        >
+          {renderLink}
+        </PagedResults>
+        <PagedResults
+          title="Photos"
+          name="photos"
+          items={photos}
+          limit={COLLAPSED_PHOTO_LIMIT}
+          listClass="sidebar-search-photo-grid"
+        >
+          {({ attachment, parent }) => {
+            const label = getFileLabel(attachment);
+            const assetUrl = attachmentUrl(attachment);
+            const { avatarContact, title } = getResultDetails(parent, chatMap.get(parent.chat_id!), handleMap);
+            return (
+              <li key={`${parent.message_id ?? parent.guid}-${attachment.attachment_id ?? label}`}>
+                <button
+                  type="button"
+                  data-search-result
+                  className="sidebar-search-photo-button"
+                  aria-label={`Open ${label} in conversation`}
+                  onClick={() => selectMessage(parent)}
+                >
+                  <span className="sidebar-search-photo-preview">
+                    {assetUrl && isImageFile(attachment) ? (
+                      <img src={assetUrl} alt="" decoding="async" loading="lazy" />
+                    ) : (
+                      <span className="sidebar-search-content-icon">
+                        <SystemSymbol name="video" />
+                      </span>
+                    )}
+                    {avatarContact ? (
+                      <span className="sidebar-search-photo-avatar" aria-hidden="true">
+                        <MessageAvatar contact={avatarContact} fallback={title} size={26} />
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              </li>
+            );
+          }}
+        </PagedResults>
+        <PagedResults
           title="Locations"
-        />
-      ) : null}
-
-      {documents.length ? (
-        <DocumentSearchSection
-          page={pages.documents}
-          hits={documents}
-          onPageChange={(page) => setPage("documents", page)}
-          onSelect={selectMessage}
-          query={committedQuery}
-        />
-      ) : null}
-
+          name="locations"
+          items={locations}
+          limit={COLLAPSED_LINK_LIMIT}
+          listClass="sidebar-search-link-grid"
+        >
+          {renderLink}
+        </PagedResults>
+        <PagedResults
+          title="Documents"
+          name="documents"
+          items={documents}
+          limit={COLLAPSED_DOCUMENT_LIMIT}
+          listClass="sidebar-search-content-list"
+        >
+          {({ attachment, parent }) => {
+            const primary = getFileLabel(attachment);
+            return (
+              <li key={`${parent.message_id ?? parent.guid}-${attachment.attachment_id ?? primary}`}>
+                <button
+                  type="button"
+                  data-search-result
+                  className="sidebar-search-content-button"
+                  aria-label={`Open ${primary} in conversation`}
+                  onClick={() => selectMessage(parent)}
+                >
+                  <span className="sidebar-search-content-icon" aria-hidden="true">
+                    <SystemSymbol name="doc-fill" />
+                  </span>
+                  <span className="sidebar-search-content-copy">
+                    <span className="sidebar-search-content-title">
+                      <SearchMatch query={committedQuery} semantic={false} text={primary} />
+                    </span>
+                    <span className="sidebar-search-content-subtitle">{attachment.mime_type || "Document"}</span>
+                  </span>
+                </button>
+              </li>
+            );
+          }}
+        </PagedResults>
+      </React.Fragment>
       {!queryNeedsCommit && !isError && !isLoading && !hasAnyResults ? (
         <div className="sidebar-search-empty sidebar-search-empty-no-results" role="status">
           No Results

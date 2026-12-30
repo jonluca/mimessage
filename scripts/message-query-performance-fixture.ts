@@ -5,6 +5,7 @@ import { Kysely, SqliteDialect } from "kysely";
 import type { CompiledQuery } from "kysely";
 import type { DB } from "../_generated/types";
 import { SQLDatabase } from "../electron-src/data/database";
+import { chatSchema } from "./message-fixture-schema";
 
 const CHAT_COUNT = 1_000;
 const MESSAGE_COUNT = 200_000;
@@ -28,18 +29,12 @@ const run = async () => {
 
   try {
     fixture.exec(`
-      CREATE TABLE chat (
-        guid TEXT, chat_identifier TEXT, display_name TEXT,
-        is_blackholed INTEGER DEFAULT 0, is_filtered INTEGER DEFAULT 0,
-        last_read_message_timestamp INTEGER
-      );
+      ${chatSchema}
       CREATE TABLE message (
         guid TEXT, text TEXT, attributedBody BLOB, date INTEGER, handle_id INTEGER DEFAULT 1,
         is_from_me INTEGER DEFAULT 0, is_read INTEGER DEFAULT 1, is_spam INTEGER DEFAULT 0
       );
       CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
-      CREATE TABLE handle (id TEXT);
-      CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
       CREATE INDEX chat_message_date ON chat_message_join(chat_id, message_date DESC, message_id DESC);
       CREATE INDEX join_message_id ON chat_message_join(message_id);
       WITH RECURSIVE ids(id) AS (
@@ -48,14 +43,17 @@ const run = async () => {
       WITH RECURSIVE ids(id) AS (
         SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < ${MESSAGE_COUNT}
       ) INSERT INTO message(ROWID, guid, text, date, is_from_me)
-        SELECT id, 'message-' || id, 'fixture opener ' || id % 10,
+        SELECT id, 'message-' || id, 'fixture opener ' || (id % 10),
                ${FIRST_MESSAGE_DATE} + id * 3600000000000, id % 2 FROM ids;
       INSERT INTO chat_message_join
         SELECT ((ROWID - 1) % ${CHAT_COUNT}) + 1, ROWID, date FROM message;
       ANALYZE;
     `);
 
-    await database.getChatList();
+    const previews = await database.getChatList();
+    assert.equal(previews.length, CHAT_COUNT);
+    assert.equal(previews[0].text, "fixture opener 0");
+    assert.equal(previews.at(-1)?.text, "fixture opener 1");
     await database.calculateWrappedStats(0);
     const chatQuery = capturedQueries.find((query) => query.sql.includes('"latest_message_date"'));
     const openerQuery = capturedQueries.find((query) => query.sql.includes('min("cmj2"."message_date")'));
@@ -158,7 +156,4 @@ const run = async () => {
   }
 };
 
-void run().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+await run();

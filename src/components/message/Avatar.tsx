@@ -1,6 +1,6 @@
-import React from "react";
+import { useMemo, useState } from "react";
 import type { Contact } from "electron-mac-contacts";
-import Avatar from "./BaseAvatar";
+import { SystemSymbol } from "../SystemSymbol";
 
 export const MessageAvatar = ({
   contact,
@@ -11,13 +11,24 @@ export const MessageAvatar = ({
   fallback?: string;
   contact: null | undefined | Contact;
 }) => {
-  const src = contact?.pngBase64;
+  const image = contact?.contactThumbnailImage?.length ? contact.contactThumbnailImage : contact?.contactImage;
+  const src = useMemo(() => (image?.length ? `data:image/png;base64,${image.toBase64()}` : undefined), [image]);
+  const [failed, setFailed] = useState<string>();
+  const name = contact?.parsedName || fallback || "";
+  const hasImage = src && failed !== src;
   return (
-    <Avatar
-      className="message-avatar"
-      alt={contact?.parsedName || fallback}
-      src={src}
+    <span
+      className={`message-avatar native-avatar native-avatar--circular${hasImage ? "" : " native-avatar--fallback"}`}
       style={{ width: size, height: size, fontSize: Math.max(11, Math.round(size * 0.4)) }}
-    />
+    >
+      {hasImage ? (
+        <img alt={name} className="native-avatar-image" src={src} onError={() => setFailed(src)} />
+      ) : (
+        name
+          .trim()
+          .match(/^\p{L}/u)?.[0]
+          .toLocaleUpperCase() || <SystemSymbol className="native-avatar-person-icon" name="person-fill" />
+      )}
+    </span>
   );
 };

@@ -1,8 +1,7 @@
 import React, { useState } from "react";
 import {
-  useContacts,
+  permissionsReady,
   useCopyDbMutation,
-  useDoesLocalDbExist,
   useHasAllowedPermissions,
   useRequestAccessMutation,
   useSkipContactsCheck,
@@ -33,15 +32,12 @@ const PermissionsDialog = ({ denied, allowed, copy }: { denied: boolean; allowed
   );
 };
 export const Onboarding = () => {
-  const { isLoading, refetch } = useDoesLocalDbExist();
-  const { data: permissions, isLoading: isLoadingPerms, refetch: refetchPerms } = useHasAllowedPermissions();
+  const { data: permissions } = useHasAllowedPermissions();
   const hasDiskAccess = permissions?.diskAccessStatus === "authorized";
   const hasContactsAccess = permissions?.contactsStatus === "authorized";
-  const { isLoading: contactsLoading } = useContacts(hasContactsAccess);
   const { mutateAsync: copyDb, isPending: isCopying } = useCopyDbMutation();
-  const { mutateAsync: skipContactsCheck } = useSkipContactsCheck();
+  const { mutateAsync: skipContactsCheck, isPending: isSkipping } = useSkipContactsCheck();
   const { mutateAsync: requestPerms, isPending: isRequestingPerms } = useRequestAccessMutation();
-  const [skipContacts, setSkipContacts] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   React.useEffect(() => {
@@ -51,7 +47,9 @@ export const Onboarding = () => {
     };
   }, []);
   const diskIsDenied = permissions?.diskAccessStatus === "denied" || permissions?.diskAccessStatus === "restricted";
-  const contactsIsDenied = permissions?.contactsStatus === "denied" || permissions?.contactsStatus === "restricted";
+  const contactsIsDenied =
+    !permissions?.contactsSkipped &&
+    (permissions?.contactsStatus === "denied" || permissions?.contactsStatus === "restricted");
   const permissionIsDenied = diskIsDenied || contactsIsDenied;
   const diskStatusMessage =
     permissions?.diskAccessStatus === "not determined"
@@ -60,13 +58,12 @@ export const Onboarding = () => {
         ? "Mimessage could not check Messages access."
         : null;
 
-  const isPastPermissions = hasDiskAccess && (hasContactsAccess || skipContacts);
+  const isPastPermissions = permissionsReady(permissions);
   const onCopy = async () => {
     setActionError(null);
     try {
       if (isPastPermissions) {
         await copyDb();
-        await refetch();
       } else {
         await requestPerms();
       }
@@ -75,9 +72,9 @@ export const Onboarding = () => {
     }
   };
 
-  const showSpinner = contactsLoading || isCopying || isLoading || isRequestingPerms || isLoadingPerms;
+  const showSpinner = isCopying || isRequestingPerms || isSkipping;
   return (
-    <NativeModal className="setup-backdrop" open>
+    <NativeModal className="setup-backdrop">
       <dialog
         open
         className="messages-modal messages-assistant setup-modal"
@@ -124,7 +121,9 @@ export const Onboarding = () => {
             <section className="setup-permission-section" aria-labelledby="setup-permission-heading">
               <h2 id="setup-permission-heading">Required Access</h2>
               <div className="setup-group setup-permissions" aria-label="Required permissions">
-                <PermissionsDialog denied={contactsIsDenied} allowed={hasContactsAccess} copy="Contacts" />
+                {!permissions?.contactsSkipped && (
+                  <PermissionsDialog denied={contactsIsDenied} allowed={hasContactsAccess} copy="Contacts" />
+                )}
                 <PermissionsDialog denied={diskIsDenied} allowed={hasDiskAccess} copy="Full Disk Access" />
               </div>
               {diskStatusMessage && (
@@ -144,16 +143,15 @@ export const Onboarding = () => {
 
         <footer className="messages-modal-actions setup-actions">
           <span className="setup-step-copy">Step {isPastPermissions ? "2" : "1"} of 2</span>
-          {hasDiskAccess && !hasContactsAccess && !isPastPermissions && (
+          {hasDiskAccess && !isPastPermissions && (
             <button
+              disabled={showSpinner}
               className="messages-modal-button setup-skip-button"
               type="button"
               onClick={async () => {
                 setActionError(null);
                 try {
                   await skipContactsCheck();
-                  setSkipContacts(true);
-                  await refetchPerms();
                 } catch (error) {
                   setActionError(error instanceof Error ? error.message : "Mimessage couldn’t update contact access.");
                 }

@@ -2,8 +2,7 @@ import type { Chat } from "../../interfaces";
 import { useMimessage } from "../../context";
 import { MessageAvatar } from "../message/Avatar";
 import React from "react";
-import type { Contact } from "electron-mac-contacts";
-import { CHAT_LIST_WIDTH } from "./ChatList";
+import { fromAppleDate } from "../../../electron-src/data/message-utils";
 import dayjs from "dayjs";
 
 export const CHAT_HEIGHT = 82;
@@ -22,7 +21,6 @@ export const isChatUnread = (chat: Chat) => {
   );
 };
 
-const APPLE_EPOCH_MILLISECONDS = 978_307_200_000;
 const conversationTimeFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const conversationWeekdayFormatter = new Intl.DateTimeFormat(undefined, { weekday: "short" });
 const conversationDateFormatter = new Intl.DateTimeFormat(undefined, {
@@ -31,26 +29,9 @@ const conversationDateFormatter = new Intl.DateTimeFormat(undefined, {
   year: "2-digit",
 });
 
-const messageDate = (value: unknown) => {
-  if (value instanceof Date) {
-    return value;
-  }
-  const numericValue = Number(value);
-  if (!Number.isFinite(numericValue) || numericValue <= 0) {
-    return null;
-  }
-  if (numericValue > 100_000_000_000_000) {
-    return new Date(numericValue / 1_000_000 + APPLE_EPOCH_MILLISECONDS);
-  }
-  if (numericValue > 10_000_000_000) {
-    return new Date(numericValue);
-  }
-  return new Date(numericValue * 1000);
-};
-
-const formatConversationDate = (value: unknown) => {
-  const date = messageDate(value);
-  if (!date) {
+const formatConversationDate = (timestamp: number) => {
+  const date = fromAppleDate(timestamp);
+  if (!Number.isFinite(date.getTime())) {
     return "";
   }
   const now = dayjs();
@@ -67,48 +48,34 @@ const formatConversationDate = (value: unknown) => {
   return conversationDateFormatter.format(date);
 };
 
-interface ChatEntryProps {
-  style?: React.CSSProperties;
-  chat: Chat;
-}
+export const isSelectedChat = (chat: Chat, id: number | null) =>
+  id !== null && (id === chat.chat_id || Boolean(chat.sameParticipantChatIds?.includes(id)));
 
-const ChatEntryRenderer = ({
-  name,
-  contact,
-  date,
-  text,
-  isSelected,
-  isUnread,
-  onClick,
-  style,
-}: {
-  name: string;
-  isSelected: boolean;
-  isUnread: boolean;
-  onClick: () => void;
-  text?: string | undefined | null;
-  contact?: Contact | null | undefined;
-  date?: unknown;
-  style?: React.CSSProperties;
-}) => {
+export const ChatEntry = React.memo(function ChatEntry({ chat }: { chat: Chat }) {
+  const isSelected = useMimessage((state) => isSelectedChat(chat, state.chatId));
   const isInWrapped = useMimessage((state) => state.isInWrapped);
+  const { name, text, handles, latest_message_date: date } = chat;
 
   return (
     <button
       type="button"
-      className={`conversation-row${isSelected ? " is-selected" : ""}${isUnread ? " is-unread" : ""}`}
-      style={{ width: CHAT_LIST_WIDTH - 16, height: CHAT_HEIGHT, minHeight: CHAT_HEIGHT, ...style }}
+      className={`conversation-row${isSelected ? " is-selected" : ""}${isChatUnread(chat) ? " is-unread" : ""}`}
+      style={{ width: "calc(100% - 16px)", height: CHAT_HEIGHT }}
       aria-current={isSelected ? "page" : undefined}
-      onClick={onClick}
+      onClick={() => {
+        if (!isSelected) {
+          useMimessage.getState().setChatId(chat.chat_id);
+        }
+      }}
     >
       <span className="conversation-unread-indicator" aria-hidden="true" />
       <span className="conversation-avatar">
-        <MessageAvatar contact={contact} fallback={name} size={52} />
+        <MessageAvatar contact={handles.length === 1 ? handles[0].contact : null} fallback={name} size={52} />
       </span>
       <span className="conversation-copy">
         <span className="conversation-title-line">
           <span className="conversation-name">{name}</span>
-          {date ? <span className="conversation-date">{formatConversationDate(date)}</span> : null}
+          {date != null ? <span className="conversation-date">{formatConversationDate(date)}</span> : null}
           {isInWrapped && (
             <span className="conversation-wrapped-mark" aria-label="Included in Wrapped">
               ✦
@@ -118,43 +85,5 @@ const ChatEntryRenderer = ({
         {text && <span className="conversation-preview">{text}</span>}
       </span>
     </button>
-  );
-};
-
-export const ChatEntry = React.memo(function ChatEntry({ chat, style }: ChatEntryProps) {
-  const isSelected = useMimessage(
-    (state) =>
-      state.chatId === chat.chat_id || Boolean(state.chatId && chat.sameParticipantChatIds?.includes(state.chatId)),
-  );
-  const setChatId = useMimessage((state) => state.setChatId);
-  const setGlobalSearch = useMimessage((state) => state.setGlobalSearch);
-  const setIsComposingNewMessage = useMimessage((state) => state.setIsComposingNewMessage);
-  const setMessageIdToBringToFocus = useMimessage((state) => state.setMessageIdToBringToFocus);
-  const setSelectedSearchMessageId = useMimessage((state) => state.setSelectedSearchMessageId);
-
-  const handles = chat.handles || [];
-  const name = chat.name;
-  const isSingleConvo = handles.length === 1;
-
-  return (
-    <ChatEntryRenderer
-      style={style}
-      isSelected={isSelected}
-      isUnread={isChatUnread(chat)}
-      onClick={() => {
-        if (isSelected) {
-          return;
-        }
-        setIsComposingNewMessage(false);
-        setMessageIdToBringToFocus(null);
-        setSelectedSearchMessageId(null);
-        setChatId(chat.chat_id!);
-        setGlobalSearch(null);
-      }}
-      contact={isSingleConvo ? handles[0].contact : null}
-      date={chat.latest_message_date}
-      name={name}
-      text={chat?.text}
-    />
   );
 });

@@ -17,9 +17,8 @@ On a macOS 26+ host, exercise the complete native lifecycle with:
 yarn test:liquid-glass
 ```
 
-The development output is `build/Release/mimessage_liquid_glass.node`; an
-architecture-qualified copy is staged under `prebuilds/darwin-<arch>/` for
-Electron Builder. The native API is
+The build stages `prebuilds/darwin-<arch>/mimessage_liquid_glass.node` for
+both development and Electron Builder. The native API is
 synchronous and consists of `support()`,
 `add(windowHandle, options)`, `update(windowHandle, options)`, and
 `remove(windowHandle)`. `windowHandle` must be the `Buffer` returned by
@@ -28,6 +27,6 @@ marshaled onto the main thread.
 
 The optional `frame` uses Electron-style top-left coordinates in logical
 points. Omit `width` or `height` to extend that edge with the window as it
-resizes. Omit `frame` entirely to fill the content view. Web content above the
+resizes. Omit `frame` on add or pass `frame: null` on update to fill the content view. Web content above the
 glass still needs transparent backgrounds wherever the native material should
 be visible.

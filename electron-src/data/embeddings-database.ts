@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DB as EmbeddingsDb } from "../../_generated/embeddings-db";
 import logger from "../utils/logger";
 import { embeddingsDbPath } from "../utils/constants";
-import BaseDatabase from "./base-database";
-import { cosineSimilarity, dotSimilarity, euclideanSimilarity } from "../semantic-search/vector-comparison";
+import { BaseDatabase } from "./base-database";
+import { createScorer } from "../semantic-search/vector-comparison";
 import SqliteDb from "better-sqlite3";
 import type { Database } from "better-sqlite3";
 import { sql } from "kysely";
@@ -27,11 +27,7 @@ interface SimilarityOptions {
   snapshotId?: string;
 }
 
-interface SemanticIndexState {
-  active_generation_id: string | null;
-  active_model: string | null;
-  active_snapshot_id: string | null;
-}
+const placeholders = (count: number) => Array(count).fill("?").join(", ");
 
 const getTableInfo = (db: Database, table: string) =>
   db.pragma(`table_info(${table})`) as Array<{ name: string; pk: number }>;
@@ -149,7 +145,7 @@ export const migrateEmbeddingsSchema = (db: Database) => {
 };
 
 const toFloat32Array = (embedding: Buffer): Float32Array | null => {
-  if (embedding.byteLength % Float32Array.BYTES_PER_ELEMENT !== 0) {
+  if (!embedding.byteLength || embedding.byteLength % Float32Array.BYTES_PER_ELEMENT !== 0) {
     return null;
   }
   try {
@@ -164,44 +160,26 @@ const toFloat32Array = (embedding: Buffer): Float32Array | null => {
 };
 
 export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
-  embeddingsCache: { text: string; embedding: Float32Array }[] = [];
-
-  private getSemanticIndexState = async (): Promise<SemanticIndexState> => {
-    const state = await this.db
-      .selectFrom("semantic_index_state")
-      .select(["active_generation_id", "active_model", "active_snapshot_id"])
-      .where("id", "=", 1)
-      .executeTakeFirst();
-    return (
-      state || {
-        active_generation_id: null,
-        active_model: null,
-        active_snapshot_id: null,
-      }
-    );
-  };
-
-  countEmbeddings = async (): Promise<number> => {
+  private async getActiveIndex(snapshotId?: string, model?: string) {
     await this.initialize();
-    const result = await this.db
-      .selectFrom("embeddings")
-      .select((expression) => expression.fn.count("embeddings.text").as("count"))
-      .executeTakeFirst();
-    return Number(result?.count || 0);
-  };
+    const state = await this.db.selectFrom("semantic_index_state").selectAll().where("id", "=", 1).executeTakeFirst();
+    if (
+      !state?.active_generation_id ||
+      !state.active_model ||
+      (snapshotId !== undefined && state.active_snapshot_id !== snapshotId) ||
+      (model !== undefined && state.active_model !== model)
+    ) {
+      return null;
+    }
+    return { generationId: state.active_generation_id, model: state.active_model };
+  }
 
-  isSemanticIndexCurrent = async (snapshotId: string, model: string): Promise<boolean> => {
-    await this.initialize();
-    const state = await this.getSemanticIndexState();
-    return Boolean(
-      state.active_generation_id && state.active_snapshot_id === snapshotId && state.active_model === model,
-    );
-  };
+  isSemanticIndexCurrent = async (snapshotId: string, model: string) =>
+    !!(await this.getActiveIndex(snapshotId, model));
 
   countCompletedMessages = async (snapshotId: string, model: string): Promise<number> => {
-    await this.initialize();
-    const state = await this.getSemanticIndexState();
-    if (!state.active_generation_id || state.active_snapshot_id !== snapshotId || state.active_model !== model) {
+    const state = await this.getActiveIndex(snapshotId, model);
+    if (!state) {
       return 0;
     }
     const result = await sql<{ count: number }>`
@@ -211,7 +189,7 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
         FROM embedding_sources AS sources
         LEFT JOIN embeddings AS vectors
           ON vectors.model = sources.model AND vectors.text = sources.text
-        WHERE sources.generation_id = ${state.active_generation_id}
+        WHERE sources.generation_id = ${state.generationId}
           AND sources.model = ${model}
         GROUP BY sources.message_guid
         HAVING COUNT(*) = COUNT(vectors.text)
@@ -225,30 +203,21 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
     if (!snapshotId || !model) {
       throw new Error("A snapshot ID and embedding model are required to stage semantic sources");
     }
-    const state = await this.getSemanticIndexState();
-    await this.db.transaction().execute(async (transaction) => {
-      let staleSources = transaction.deleteFrom("embedding_sources");
-      if (state.active_generation_id) {
-        staleSources = staleSources.where("generation_id", "!=", state.active_generation_id);
-      }
-      await staleSources.execute();
-    });
+    await sql`
+      DELETE FROM embedding_sources
+      WHERE generation_id IS NOT (SELECT active_generation_id FROM semantic_index_state WHERE id = 1)
+    `.execute(this.db);
     return randomUUID();
   };
 
   discardSourceGeneration = async (generationId: string): Promise<void> => {
     await this.initialize();
-    const state = await this.getSemanticIndexState();
-    if (state.active_generation_id === generationId) {
-      // Promotion is atomic. If the Messages snapshot changed immediately
-      // afterwards, retaining its old snapshot ID makes every currentness check
-      // fail closed while preserving reusable vectors for the next rebuild.
-      return;
-    }
-    // Keep successfully-created, model-keyed vectors so a retry does not pay to
-    // recreate them. They cannot participate in ranking without an active source
-    // mapping and are pruned by the next successful promotion.
-    await this.db.deleteFrom("embedding_sources").where("generation_id", "=", generationId).execute();
+    // Never discard promoted mappings or paid vectors. A retry can reuse both.
+    await sql`
+      DELETE FROM embedding_sources
+      WHERE generation_id = ${generationId}
+        AND generation_id IS NOT (SELECT active_generation_id FROM semantic_index_state WHERE id = 1)
+    `.execute(this.db);
   };
 
   promoteSourceGeneration = async (
@@ -313,29 +282,15 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
     comparisonFunction: "cosine" | "euclidean" | "dot" = "cosine",
     options: SimilarityOptions = {},
   ) => {
-    await this.initialize();
+    if (!embedding.length || options.allowedTexts?.length === 0) {
+      return [];
+    }
     const model = options.model || LEGACY_EMBEDDING_MODEL;
-    const state = await this.getSemanticIndexState();
-    if (
-      !state.active_generation_id ||
-      state.active_model !== model ||
-      (options.snapshotId !== undefined && state.active_snapshot_id !== options.snapshotId)
-    ) {
+    const state = await this.getActiveIndex(options.snapshotId, model);
+    if (!state) {
       return [];
     }
-    if (options.allowedTexts && !options.allowedTexts.length) {
-      return [];
-    }
-
-    const func =
-      comparisonFunction === "cosine"
-        ? cosineSimilarity
-        : comparisonFunction === "euclidean"
-          ? euclideanSimilarity
-          : dotSimilarity;
-    const prefersHigherScore = comparisonFunction !== "euclidean";
-    const isBetter = (a: number, b: number) => (prefersHigherScore ? a > b : a < b);
-    const isWorse = (a: number, b: number) => (prefersHigherScore ? a < b : a > b);
+    const score = createScorer(embedding, comparisonFunction);
     const best: { similarity: number; text: string }[] = [];
     const siftWorstDown = (start: number) => {
       let parent = start;
@@ -343,10 +298,10 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
         const left = parent * 2 + 1;
         const right = left + 1;
         let worse = parent;
-        if (left < best.length && isWorse(best[left].similarity, best[worse].similarity)) {
+        if (left < best.length && best[left].similarity < best[worse].similarity) {
           worse = left;
         }
-        if (right < best.length && isWorse(best[right].similarity, best[worse].similarity)) {
+        if (right < best.length && best[right].similarity < best[worse].similarity) {
           worse = right;
         }
         if (worse === parent) {
@@ -362,20 +317,19 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
       if (!candidate || candidate.length !== embedding.length) {
         return;
       }
-      const similarity = func(embedding, candidate);
+      const similarity = score(candidate);
       if (!Number.isFinite(similarity)) {
         return;
       }
-      const item = { similarity, text };
       if (best.length < 100) {
-        best.push(item);
+        best.push({ similarity, text });
         if (best.length === 100) {
           for (let index = Math.floor(best.length / 2) - 1; index >= 0; index--) {
             siftWorstDown(index);
           }
         }
-      } else if (isBetter(item.similarity, best[0].similarity)) {
-        best[0] = item;
+      } else if (similarity > best[0].similarity) {
+        best[0] = { similarity, text };
         siftWorstDown(0);
       }
     };
@@ -388,16 +342,15 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
         allowedChunks = new Set<string>();
         for (let offset = 0; offset < allowedMessages.length; offset += IN_QUERY_PAGE_SIZE) {
           const page = allowedMessages.slice(offset, offset + IN_QUERY_PAGE_SIZE);
-          const placeholders = page.map(() => "?").join(", ");
           const sourceRows = nativeDb
             .prepare(
               `SELECT DISTINCT text
                FROM embedding_sources
                WHERE generation_id = ?
                  AND model = ?
-                 AND message_text IN (${placeholders})`,
+                 AND message_text IN (${placeholders(page.length)})`,
             )
-            .iterate(state.active_generation_id, model, ...page) as Iterable<{ text: string }>;
+            .iterate(state.generationId, model, ...page) as Iterable<{ text: string }>;
           for (const source of sourceRows) {
             allowedChunks.add(source.text);
           }
@@ -411,12 +364,11 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
         const chunkTexts = [...allowedChunks];
         for (let offset = 0; offset < chunkTexts.length; offset += IN_QUERY_PAGE_SIZE) {
           const page = chunkTexts.slice(offset, offset + IN_QUERY_PAGE_SIZE);
-          const placeholders = page.map(() => "?").join(", ");
           const rows = nativeDb
             .prepare(
               `SELECT text, embedding
                FROM embeddings
-               WHERE model = ? AND text IN (${placeholders})`,
+               WHERE model = ? AND text IN (${placeholders(page.length)})`,
             )
             .iterate(model, ...page) as Iterable<{ embedding: Buffer; text: string }>;
           for (const row of rows) {
@@ -437,7 +389,7 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
                    AND sources.text = vectors.text
                )`,
           )
-          .iterate(model, state.active_generation_id) as Iterable<{ embedding: Buffer; text: string }>;
+          .iterate(model, state.generationId) as Iterable<{ embedding: Buffer; text: string }>;
         for (const row of rows) {
           consider(row.text, row.embedding);
         }
@@ -446,25 +398,13 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
       nativeDb.close();
     }
 
-    best.sort((a, b) => (prefersHigherScore ? b.similarity - a.similarity : a.similarity - b.similarity));
+    best.sort((a, b) => b.similarity - a.similarity);
     return best.map((item) => item.text);
   };
 
-  loadVectorsIntoMemory = async () => {
-    await this.initialize();
-    logger.info("Semantic vectors will be streamed from SQLite to keep memory usage bounded");
-  };
-
-  embeddingsCacheSize = () => this.embeddingsCache.length;
-
   getEmbeddingByText = async (text: string, model = LEGACY_EMBEDDING_MODEL, snapshotId?: string) => {
-    await this.initialize();
-    const state = await this.getSemanticIndexState();
-    if (
-      !state.active_generation_id ||
-      state.active_model !== model ||
-      (snapshotId !== undefined && state.active_snapshot_id !== snapshotId)
-    ) {
+    const state = await this.getActiveIndex(snapshotId, model);
+    if (!state) {
       return null;
     }
     const result = await this.db
@@ -477,7 +417,7 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
           expression
             .selectFrom("embedding_sources as sources")
             .select("sources.text")
-            .where("sources.generation_id", "=", state.active_generation_id!)
+            .where("sources.generation_id", "=", state.generationId)
             .whereRef("sources.model", "=", "vectors.model")
             .whereRef("sources.text", "=", "vectors.text"),
         ),
@@ -493,20 +433,15 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
   getQueryEmbedding = async (queryText: string, model: string) => {
     await this.initialize();
     const result = await this.db
-      .selectFrom("query_embeddings")
-      .select(["query_text", "embedding"])
-      .where("model", "=", model)
-      .where("query_text", "=", queryText)
-      .executeTakeFirst();
-    if (!result) {
-      return null;
-    }
-    await this.db
       .updateTable("query_embeddings")
       .set({ last_used_at: Date.now() })
       .where("model", "=", model)
       .where("query_text", "=", queryText)
-      .execute();
+      .returning(["query_text", "embedding"])
+      .executeTakeFirst();
+    if (!result) {
+      return null;
+    }
     const embedding = toFloat32Array(result.embedding);
     return embedding ? { text: result.query_text, embedding } : null;
   };
@@ -542,12 +477,6 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
     });
   };
 
-  getAllText = async (): Promise<string[]> => {
-    await this.initialize();
-    const result = await this.db.selectFrom("embeddings").select("text").distinct().execute();
-    return result.map((row) => row.text);
-  };
-
   getExistingText = async (texts: string[], model = LEGACY_EMBEDDING_MODEL): Promise<string[]> => {
     await this.initialize();
     if (!texts.length) {
@@ -576,12 +505,11 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
       return;
     }
     await this.db.transaction().execute(async (transaction) => {
-      const pageSize = 500;
-      for (let offset = 0; offset < sources.length; offset += pageSize) {
+      for (let offset = 0; offset < sources.length; offset += IN_QUERY_PAGE_SIZE) {
         await transaction
           .insertInto("embedding_sources")
           .values(
-            sources.slice(offset, offset + pageSize).map((source) => ({
+            sources.slice(offset, offset + IN_QUERY_PAGE_SIZE).map((source) => ({
               chunk_index: source.chunkIndex,
               generation_id: generationId,
               message_guid: source.messageGuid,
@@ -608,100 +536,59 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
     limit = 10_000,
     allowedMessageGuids?: string[],
   ): Promise<string[]> => {
-    await this.initialize();
-    if (!texts.length || limit <= 0) {
+    if (!texts.length || limit <= 0 || allowedMessageGuids?.length === 0) {
       return [];
     }
-    const state = await this.getSemanticIndexState();
-    if (
-      !state.active_generation_id ||
-      !state.active_model ||
-      (snapshotId !== undefined && state.active_snapshot_id !== snapshotId)
-    ) {
+    const state = await this.getActiveIndex(snapshotId);
+    if (!state) {
       return [];
     }
-
-    const allowedMessages = allowedMessageGuids ? new Set(allowedMessageGuids) : undefined;
-    if (allowedMessages?.size === 0) {
-      return [];
-    }
-    const messageGuids: string[] = [];
-    const seen = new Set<string>();
+    const allowed = allowedMessageGuids && new Set(allowedMessageGuids);
+    const ranked = new Set(texts);
+    const found = new Set<string>();
     const nativeDb = new SqliteDb(this.path, { fileMustExist: true, readonly: true });
     try {
-      let scopedRows: Map<string, { message_guid: string }[]> | undefined;
-      if (allowedMessages && allowedMessages.size <= IN_QUERY_PAGE_SIZE) {
-        // A common text can belong to thousands of unrelated messages. For a
-        // small filtered scope, use the generation/message primary key first.
-        const placeholders = Array.from(allowedMessages, () => "?").join(", ");
+      // A common text can belong to thousands of unrelated messages. For a
+      // small scope, look up by message first and keep SQLite source order.
+      let scoped: Map<string, string[]> | undefined;
+      if (allowed && allowed.size <= IN_QUERY_PAGE_SIZE) {
+        scoped = new Map();
         const rows = nativeDb
-          .prepare(
-            `SELECT rowid, model, text, message_guid
-             FROM embedding_sources
-             WHERE generation_id = ? AND message_guid IN (${placeholders})`,
+          .prepare<string[], { text: string; message_guid: string }>(
+            `SELECT text, message_guid FROM embedding_sources
+           WHERE generation_id = ? AND message_guid IN (${placeholders(allowed.size)}) AND model = ?
+           ORDER BY rowid`,
           )
-          .iterate(state.active_generation_id, ...allowedMessages) as Iterable<{
-          rowid: number;
-          model: string;
-          text: string;
-          message_guid: string;
-        }>;
-        const rankedTexts = new Set(texts);
-        const matches = new Map<string, Map<string, number>>();
-        for (const row of rows) {
-          if (row.model !== state.active_model || !rankedTexts.has(row.text)) {
-            continue;
-          }
-          let textMatches = matches.get(row.text);
-          if (!textMatches) {
-            textMatches = new Map();
-            matches.set(row.text, textMatches);
-          }
-          const previousRowid = textMatches.get(row.message_guid);
-          if (previousRowid === undefined || row.rowid < previousRowid) {
-            textMatches.set(row.message_guid, row.rowid);
+          .iterate(state.generationId, ...allowed, state.model);
+        for (const { text, message_guid } of rows) {
+          if (ranked.has(text)) {
+            const matches = scoped.get(text) ?? [];
+            matches.push(message_guid);
+            scoped.set(text, matches);
           }
         }
-        // The text index yields source rows in rowid order. Preserve that order
-        // within each ranked text, including messages with repeated chunks.
-        scopedRows = new Map(
-          [...matches].map(([text, textMatches]) => [
-            text,
-            [...textMatches].sort((a, b) => a[1] - b[1]).map(([messageGuid]) => ({ message_guid: messageGuid })),
-          ]),
-        );
       }
-      const statement = nativeDb.prepare(
-        `SELECT message_guid
-         FROM embedding_sources
-         WHERE generation_id = ? AND model = ? AND text = ?`,
-      );
-      for (const text of texts) {
-        if (messageGuids.length >= limit) {
-          break;
-        }
-        const rows = scopedRows
-          ? scopedRows.get(text) || []
-          : (statement.iterate(state.active_generation_id, state.active_model, text) as Iterable<{
-              message_guid: string;
-            }>);
-        for (const row of rows) {
-          if (allowedMessages && !allowedMessages.has(row.message_guid)) {
-            continue;
-          }
-          if (!seen.has(row.message_guid)) {
-            seen.add(row.message_guid);
-            messageGuids.push(row.message_guid);
-            if (messageGuids.length >= limit) {
-              break;
+      const statement = nativeDb
+        .prepare<string[], string>(
+          `SELECT message_guid FROM embedding_sources
+         WHERE generation_id = ? AND model = ? AND text = ? ORDER BY rowid`,
+        )
+        .pluck();
+      for (const text of ranked) {
+        const guids = scoped ? (scoped.get(text) ?? []) : statement.iterate(state.generationId, state.model, text);
+        for (const guid of guids) {
+          if (!allowed || allowed.has(guid)) {
+            found.add(guid);
+            if (found.size >= limit) {
+              return [...found];
             }
           }
         }
       }
+      return [...found];
     } finally {
       nativeDb.close();
     }
-    return messageGuids;
   };
 
   insertEmbeddings = async (embeddings: { input: string; values: number[] }[], model = LEGACY_EMBEDDING_MODEL) => {
@@ -727,13 +614,10 @@ export class EmbeddingsDatabase extends BaseDatabase<EmbeddingsDb> {
         })),
       )
       .execute();
-    if (this.embeddingsCache.length) {
-      this.embeddingsCache = [];
-    }
   };
 }
 
-const embeddingsDb = new EmbeddingsDatabase("Embeddings DB", embeddingsDbPath, async (db) => {
+const embeddingsDb = new EmbeddingsDatabase("Embeddings DB", embeddingsDbPath, (db) => {
   logger.info("Migrating semantic-search tables");
   migrateEmbeddingsSchema(db);
   logger.info("Semantic-search tables ready");

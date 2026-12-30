@@ -1,4 +1,4 @@
-const words = [
+const stopWords = new Set([
   "a",
   "as",
   "able",
@@ -895,9 +895,6 @@ const words = [
   "0",
   "10",
   "+",
-];
+]);
 
-const wordSet = new Set(words);
-export const removeStopWords = (text: string[]) => {
-  return text.filter((word) => word && !wordSet.has(word));
-};
+export const isSignificantWord = (word: string) => !!word && !stopWords.has(word);

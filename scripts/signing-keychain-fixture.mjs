@@ -76,9 +76,14 @@ const result = await exports.createKeychain({
 });
 
 const commands = (name) => calls.filter((args) => args[0] === name);
-const argument = (args, flag) => args[args.indexOf(flag) + 1];
-assert.equal(commands("create-keychain").length, 1);
-const generatedPassword = argument(commands("create-keychain")[0], "-p");
+const argument = (args, flag) => {
+  const index = args.indexOf(flag);
+  assert.ok(index > 0 && index + 1 < args.length, `Missing ${flag} on ${args[0]}`);
+  return args[index + 1];
+};
+const created = commands("create-keychain");
+assert.equal(created.length, 1);
+const generatedPassword = argument(created[0], "-p");
 assert.equal(generatedPassword, Buffer.from("synthetic-keychain-password").toString("base64"));
 assert.deepEqual(
   commands("unlock-keychain").map((args) => argument(args, "-p")),
@@ -94,10 +99,7 @@ assert.deepEqual(
 );
 assert.deepEqual(
   commands("set-key-partition-list").map((args) => [argument(args, "-k"), args.at(-1)]),
-  [
-    [generatedPassword, result.keychainFile],
-    [generatedPassword, result.keychainFile],
-  ],
-  "both identity partition lists must use the generated keychain password, not archive passwords",
+  Array.from(certificates, () => [generatedPassword, result.keychainFile]),
+  "each identity partition list must use the generated keychain password",
 );
 console.log("Signing keychain fixture passed: generated keychain password and distinct PKCS12 passwords");

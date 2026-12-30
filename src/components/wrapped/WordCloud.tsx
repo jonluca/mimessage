@@ -1,7 +1,7 @@
 import React from "react";
 import { computeWords } from "@isoterik/react-word-cloud";
 import type { ComputedWordData, Word } from "@isoterik/react-word-cloud";
-import { useSlowWrappedStats } from "../../hooks/dataHooks";
+import type { SlowWrappedStats } from "../../interfaces";
 import { SectionHeader, SectionWrapper } from "./Containers";
 import { ErrorBoundary } from "../ErrorBoundary";
 
@@ -102,20 +102,14 @@ const DeterministicWordCloud = ({ words }: { words: Word[] }) => {
   );
 };
 
-export const SimpleWordcloud = () => {
-  const { data: wrappedStats, isLoading } = useSlowWrappedStats();
-
-  const topOneHundred = wrappedStats?.topOneHundred;
-  const data = React.useMemo(
-    () =>
-      (
-        topOneHundred?.map((l) => ({
-          text: l[0],
-          value: l[1],
-        })) || []
-      ).slice(0, 50),
-    [topOneHundred],
-  );
+export const SimpleWordcloud = ({
+  words,
+  isLoading,
+}: {
+  words?: SlowWrappedStats["topOneHundred"];
+  isLoading: boolean;
+}) => {
+  const data = React.useMemo(() => words?.slice(0, 50).map(([text, value]) => ({ text, value })) || [], [words]);
   return (
     <SectionWrapper className="wrapped-wordcloud-card">
       <SectionHeader>Favorite Words</SectionHeader>

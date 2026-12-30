@@ -1,17 +1,9 @@
-import React, { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useMimessage } from "../../context";
 import { useChatList } from "../../hooks/dataHooks";
 import type { Chat } from "../../interfaces";
 import { MessageAvatar } from "../message/Avatar";
 import { SystemSymbol } from "../SystemSymbol";
-
-const AddContactIcon = () => <SystemSymbol name="plus-circle-fill" />;
-
-const PlusIcon = () => <SystemSymbol name="plus" />;
-
-const AudioIcon = () => <SystemSymbol name="waveform" />;
-
-const EmojiIcon = () => <SystemSymbol name="face-smiling" />;
 
 const chatSearchText = (chat: Chat) =>
   [
@@ -29,35 +21,32 @@ const chatSearchText = (chat: Chat) =>
     .toLocaleLowerCase();
 
 export const NewMessage = () => {
-  const { data: chats } = useChatList();
+  const chats = useChatList();
   const [recipient, setRecipient] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
   const setChatId = useMimessage((state) => state.setChatId);
-  const setIsComposingNewMessage = useMimessage((state) => state.setIsComposingNewMessage);
   const normalizedRecipient = recipient.trim().toLocaleLowerCase();
   const suggestions = useMemo(() => {
     if (!normalizedRecipient) {
       return [];
     }
     const seen = new Set<number>();
-    return (chats || [])
-      .filter((chat) => {
-        if (chat.chat_id === null || seen.has(chat.chat_id) || !chatSearchText(chat).includes(normalizedRecipient)) {
-          return false;
-        }
-        seen.add(chat.chat_id);
-        return true;
-      })
-      .slice(0, 8);
-  }, [chats, normalizedRecipient]);
-
-  const openConversation = (chat: Chat) => {
-    if (chat.chat_id === null) {
-      return;
+    const matches: Chat[] = [];
+    for (const chat of chats) {
+      if (chat.chat_id === null || seen.has(chat.chat_id) || !chatSearchText(chat).includes(normalizedRecipient)) {
+        continue;
+      }
+      matches.push(chat);
+      if (matches.length === 8) {
+        break;
+      }
+      seen.add(chat.chat_id);
+      for (const id of chat.sameParticipantChatIds || []) {
+        seen.add(id);
+      }
     }
-    setIsComposingNewMessage(false);
-    setChatId(chat.chat_id);
-  };
+    return matches;
+  }, [chats, normalizedRecipient]);
 
   return (
     <main className="conversation-pane new-message-pane" aria-label="New Message">
@@ -72,13 +61,16 @@ export const NewMessage = () => {
           spellCheck={false}
           onChange={(event) => setRecipient(event.currentTarget.value)}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) {
+              return;
+            }
             if (event.key === "ArrowDown" && suggestions.length) {
               event.preventDefault();
               document.querySelector<HTMLElement>(".new-message-suggestion")?.focus();
             }
             if (event.key === "Enter" && suggestions[0]) {
               event.preventDefault();
-              openConversation(suggestions[0]);
+              setChatId(suggestions[0].chat_id);
             }
           }}
         />
@@ -89,7 +81,7 @@ export const NewMessage = () => {
           title="Choose an existing conversation"
           onClick={() => inputRef.current?.focus()}
         >
-          <AddContactIcon />
+          <SystemSymbol name="plus-circle-fill" />
         </button>
       </header>
 
@@ -99,7 +91,7 @@ export const NewMessage = () => {
             const singleContact = chat.handles.length === 1 ? chat.handles[0]?.contact : null;
             return (
               <li key={chat.chat_id}>
-                <button type="button" className="new-message-suggestion" onClick={() => openConversation(chat)}>
+                <button type="button" className="new-message-suggestion" onClick={() => setChatId(chat.chat_id)}>
                   <MessageAvatar contact={singleContact} fallback={chat.name || "?"} size={30} />
                   <span>
                     <strong>{chat.name || "Unknown"}</strong>
@@ -121,12 +113,12 @@ export const NewMessage = () => {
           aria-haspopup="menu"
           onClick={() => void global.ipcRenderer.invoke("showMessageAppsMenu")}
         >
-          <PlusIcon />
+          <SystemSymbol name="plus" />
         </button>
         <div className="message-composer-field is-disabled">
           <textarea className="message-composer-input" disabled aria-label="Message" rows={1} placeholder="iMessage" />
           <span className="new-message-audio-icon" aria-hidden="true">
-            <AudioIcon />
+            <SystemSymbol name="waveform" />
           </span>
         </div>
         <button
@@ -135,7 +127,7 @@ export const NewMessage = () => {
           aria-label="Show emoji and symbols"
           onClick={() => void global.ipcRenderer.invoke("showEmojiPanel")}
         >
-          <EmojiIcon />
+          <SystemSymbol name="face-smiling" />
         </button>
       </footer>
     </main>

@@ -1,4 +1,3 @@
-import { useMemo } from "react";
 import { useMimessage, WRAPPED_ALL_TIME_YEAR } from "../../context";
 import { useEarliestMessageDate } from "../../hooks/dataHooks";
 
@@ -8,19 +7,9 @@ export const YearSelector = () => {
 
   const { data: earliestDate } = useEarliestMessageDate();
 
-  const yearOptions = useMemo(() => {
-    const earliestYear = earliestDate?.getFullYear() ?? 2020;
-    const currentYear = new Date().getFullYear();
-    const years = [];
-    for (let i = currentYear; i >= earliestYear; i--) {
-      years.push(i);
-    }
-    const sortedYears = years.sort().reverse();
-    return [
-      { value: WRAPPED_ALL_TIME_YEAR, label: "All Time" },
-      ...sortedYears.map((year) => ({ value: year, label: year.toString() })),
-    ];
-  }, [earliestDate]);
+  const currentYear = new Date().getFullYear();
+  const earliest = earliestDate?.getFullYear() ?? currentYear;
+  const years = Array.from({ length: currentYear - earliest + 1 }, (_, index) => currentYear - index);
 
   return (
     <div className="wrapped-year-selector">
@@ -30,9 +19,10 @@ export const YearSelector = () => {
         onChange={(event) => setWrappedYear(Number(event.currentTarget.value))}
         aria-label="Show Wrapped statistics for year"
       >
-        {yearOptions.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
+        <option value={WRAPPED_ALL_TIME_YEAR}>All Time</option>
+        {years.map((year) => (
+          <option key={year} value={year}>
+            {year}
           </option>
         ))}
       </select>

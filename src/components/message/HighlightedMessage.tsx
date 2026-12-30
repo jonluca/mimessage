@@ -1,15 +1,12 @@
 import { useMimessage } from "../../context";
-import React from "react";
 import { AttachmentView } from "./AttachmentView";
 import { NativeModal } from "../NativeModal";
-import { useHomeDir, useOpenFileAtLocation } from "../../hooks/dataHooks";
+import { openFileAtLocation } from "../../hooks/dataHooks";
 import { SystemSymbol } from "../SystemSymbol";
 
 export const HighlightedMessage = () => {
   const highlightedMessage = useMimessage((state) => state.highlightedMessage);
   const setHighlightedMessage = useMimessage((state) => state.setHighlightedMessage);
-  const { data: homedir } = useHomeDir();
-  const openFileAtLocation = useOpenFileAtLocation();
   const handleClose = () => {
     setHighlightedMessage(null);
   };
@@ -19,15 +16,10 @@ export const HighlightedMessage = () => {
   }
 
   const title = highlightedMessage.transfer_name || "Attachment Preview";
-  const originalPath = highlightedMessage.filename || "";
-  const absolutePath = originalPath.startsWith("~/")
-    ? homedir
-      ? `${homedir}${originalPath.slice(1)}`
-      : ""
-    : originalPath;
+  const path = highlightedMessage.filename;
 
   return (
-    <NativeModal allowBackdropClose className="attachment-preview-backdrop" open onClose={handleClose}>
+    <NativeModal allowBackdropClose className="attachment-preview-backdrop" onClose={handleClose}>
       <dialog open aria-labelledby="attachment-preview-title" aria-modal="true" className="attachment-preview-window">
         <header className="attachment-preview-toolbar">
           <button
@@ -46,12 +38,12 @@ export const HighlightedMessage = () => {
           <button
             aria-label={`Reveal ${title} in Finder`}
             className="attachment-preview-reveal"
-            disabled={!absolutePath}
+            disabled={!path}
             title="Reveal in Finder"
             type="button"
             onClick={() => {
-              if (absolutePath) {
-                void openFileAtLocation(absolutePath);
+              if (path) {
+                void openFileAtLocation(path);
               }
             }}
           >

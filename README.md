@@ -1,105 +1,71 @@
 # MiMessage
 
-MiMessage is a free and privacy preserving UI to help search, export and visualize your iMessage conversations. It helps export conversations, search conversations, and visualize stats about your conversations.
+[Download MiMessage for Apple Silicon or Intel](https://github.com/jonluca/mimessage/releases). It reads a local copy of your Messages history so you can search, export, and explore conversations. It cannot send iMessages.
 
-![App screenshot](readme-assets/img.png?raw=true "Mimessage App")
+![MiMessage conversation viewer](readme-assets/img.png?raw=true)
 
-## Installation
+## Using MiMessage
 
-To install the application, check out the releases tab and download the app for your architecture. https://github.com/jonluca/mimessage/releases
+- Grant Full Disk Access to import `~/Library/Messages/chat.db`. Contacts access is optional and lets MiMessage show names and photos.
+- Use **File → Load New Messages** to refresh the snapshot or **File → Load Custom chat.db…** to import another database. Missing messages or media may still be downloading in Messages. Refresh once they’re available on this Mac.
+- Search across conversations in the sidebar. For a single conversation, open its details and choose **Edit → Search Conversation…**. Select **Regex** to match a regular expression.
+- Choose **Edit → Export Conversation…** in conversation details to save text, CSV, or JSON. CSV includes timestamps in ISO 8601 format. You can also copy attachments or include the full message records in JSON.
+- Open **File → iMessage Wrapped…** to explore activity by year and conversation.
 
-## Release automation
+![iMessage Wrapped](readme-assets/wrapped.png?raw=true)
 
-The GitHub Actions `CI` workflow can be run manually to build, Developer ID sign, notarize, staple, and verify both Apple Silicon and Intel artifacts without publishing them. A tag must exactly match `v<package.json version>` before the verified artifacts can be published as a prerelease.
+## Optional AI features
 
-The release job requires these repository Actions secrets:
+Ordinary search, exports, and Wrapped run locally. Semantic search and AI replies use your OpenAI API key and can incur charges.
 
-- `APPLE_API_KEY_P8`: App Store Connect API private key contents
-- `APPLE_API_KEY_ID`: App Store Connect API key ID
-- `APPLE_API_ISSUER`: App Store Connect issuer ID
-- `CSC_LINK`: base64 PKCS#12 containing the Developer ID Application certificate and private key
-- `CSC_KEY_PASSWORD`: password protecting that PKCS#12 archive
-
-The legacy `APPLE_ID` and `APPLE_ID_PASSWORD` secrets are not required by the API-key workflow.
-
-Electron Builder is pinned to 26.15.3 with the [upstream temporary-keychain password fix](https://github.com/electron-userland/electron-builder/pull/10172) applied during installation. `yarn test:signing` verifies that keychain operations use the keychain password while each certificate import uses its own archive password. Remove the patch when upgrading to a release that includes this fix.
-
-## Features
-
-This alternative UI provides several advanced features, including:
-
-- **Semantic Search**: Use OpenAI embeddings stored locally to search your messages by meaning
-- **Wrapped**: See the stats for all your iMessage conversations
-- **Custom Filters**: Apply custom filters to refine your search results and find exactly what you're looking for.
-- **Conversation Export**: Export all the data of a given conversation in a user-friendly format for archival purposes or analysis.
-- **Regex Search**: Search your conversations using powerful regular expressions to find specific messages or patterns.
-- **Media Export**: Easily export all media (images, videos, etc.) from a conversation to a separate folder.
-- **AI Conversation**: Have a conversation with anyone you've talked to before, in their voice
-
-Please note that this application is for viewing and managing iMessage conversations only. It does **NOT** allow you to send messages.
-
-### Wrapped
-
-Mimessage also creates an "iMessage Wrapped" - a Spotify Wrapped, but for your conversations. It will generate some statistics about your conversations.
-
-![Wrapped](readme-assets/wrapped.png?raw=true "My iMessage Wrapped")
-
-Fun sidenote: ChatGPT actually came up with a lot of the stats that would be interesting to see.
-
-![ChatGPT ideas](readme-assets/chatgpt.png?raw=true "ChatGPT generated the stats")
-
-### My stats look wrong
-
-If a lot of your conversations are missing attachments, or the stats look wrong, you can try the following:
-
-- Open up iMessage settings
-- Unselect "Enable Messages in iCloud"
-- In the prompt, select "Only this device"
-- Re-enable Messages in iCloud
-- Wait for the messages to sync and download (You can see progress in the bottom right of the iMessage app)
-
-This will force iMessage to download all the attachments and messages to your computer. This process might take a while depending on how many messages you have.
-
-## Creating embedding is slow
-
-The [OpenAI rate limits](https://platform.openai.com/docs/guides/rate-limits/overview) are dependent on your tier and account age. Make sure you're on the "Pay as you go" plan, and your account is at least 48 hours old.
+- Creating the semantic index sends eligible message text to OpenAI. MiMessage stores the embeddings locally and sends uncached semantic queries to OpenAI. You can review estimates in **Settings → General → Set Up…** before starting.
+- AI replies send your prompt, relevant conversation history, and persona instructions to OpenAI. Replies appear only in MiMessage.
 
 ## Developing
 
-First clone the repo, then run `yarn` to install dependencies. Then run `yarn dev` to start the application.
-
-The recommended Node.js version is v24.20.0.
+Use the Node.js version in [`.nvmrc`](.nvmrc) and Yarn Classic on macOS. Building the Liquid Glass module requires Xcode with the macOS 26 SDK or newer. To import the system database in development, grant Full Disk Access to the terminal or IDE launching the app.
 
 ```bash
 git clone git@github.com:jonluca/mimessage.git
 cd mimessage
-yarn install
+nvm use
+yarn install --frozen-lockfile
 yarn dev
 ```
 
-Before submitting changes, run the formatter, linter, and TypeScript checks:
+Use `yarn dev:workers` to exercise the production database workers. `yarn gen-types` reads the imported snapshot, falling back to the system database, and updates the declarations in `_generated`. It also reads the embeddings database when available.
+
+### Verification
 
 ```bash
-yarn format:check
-yarn lint
-yarn typecheck
+yarn format:check && yarn lint && yarn typecheck
+yarn test:messages && yarn test:wrapped && yarn test:snapshots
+yarn test:export && yarn test:renderer && yarn test:performance
+yarn test:semantic --benchmark
+yarn test:signing && yarn test:liquid-glass
+yarn build
 ```
 
-The performance checks use synthetic data and do not read your Messages library or call an embedding API:
+The fixtures use synthetic data and make no embedding requests. Benchmarks check result equivalence and report machine-dependent timings. Use `yarn lint:staged` to fix only staged files.
 
-```bash
-yarn test:renderer     # Electron render counts, selection, and message updates
-yarn test:performance  # SQLite query equivalence and before/after timings
-yarn test:semantic --benchmark  # Duplicate tokenization and filtered lookup timings
-```
+## Release automation
 
-Query timings depend on the machine; the benchmark asserts matching results without a wall-clock threshold.
+Run the GitHub Actions `CI` workflow manually to build, sign, notarize, staple, and verify both architectures without publishing. Prerelease tags must match `v<package.json version>` exactly.
 
-To apply the lint and format fixes only to files that are already staged, run `yarn lint:staged`.
+The release job uses these repository secrets.
 
-Important note: your IDE or your terminal must have full disk access enabled in permissions. It will also request contacts permissions, to be able to read your contacts to map the phone numbers to names.
+| Secret             | Value                                                                                |
+| ------------------ | ------------------------------------------------------------------------------------ |
+| `APPLE_API_KEY_P8` | App Store Connect API private key contents                                           |
+| `APPLE_API_KEY_ID` | App Store Connect API key ID                                                         |
+| `APPLE_API_ISSUER` | App Store Connect issuer ID                                                          |
+| `CSC_LINK`         | Base64 PKCS#12 archive with the Developer ID Application certificate and private key |
+| `CSC_KEY_PASSWORD` | Password for the PKCS#12 archive                                                     |
+
+The API key replaces the legacy `APPLE_ID` and `APPLE_ID_PASSWORD` credentials. Installation applies the [temporary keychain password fix](https://github.com/electron-userland/electron-builder/pull/10172) to Electron Builder 26.15.3. `yarn test:signing` checks that keychain operations and certificate imports use their respective passwords. Remove the patch when upgrading to a release that includes the fix.
 
 ## Credits
 
-- [imessage-exporter](https://github.com/ReagentX/imessage-exporter) was used to help understand the database schema
-- [BlueBubbles](https://github.com/BlueBubblesApp/bluebubbles-app) was used to understand some messages specific types and enums
+- [imessage-exporter](https://github.com/ReagentX/imessage-exporter) helped document the database schema.
+- [BlueBubbles](https://github.com/BlueBubblesApp/bluebubbles-app) helped identify Messages types and enums.
+- [Early ChatGPT suggestions](readme-assets/chatgpt.png?raw=true) inspired several Wrapped statistics.

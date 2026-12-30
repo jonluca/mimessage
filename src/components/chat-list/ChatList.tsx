@@ -1,18 +1,17 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useChatList } from "../../hooks/dataHooks";
-import type { Chat } from "../../interfaces";
+import type { Chat, ConversationListFilter } from "../../interfaces";
 import { useMimessage } from "../../context";
 import { SearchBar } from "./SearchBox";
 import Fuse from "fuse.js";
-import { ConversationFilterButton, type ConversationListFilter } from "./ImessageWrapped";
-import { CHAT_HEIGHT, ChatEntry, isChatUnread } from "./ChatEntry";
+import { ConversationFilterButton } from "./ImessageWrapped";
+import { CHAT_HEIGHT, ChatEntry, isChatUnread, isSelectedChat } from "./ChatEntry";
 import { Virtuoso } from "react-virtuoso";
 import { YearSelector } from "../wrapped/YearSelector";
 import { SidebarSearchResults } from "../global-search/GlobalSearch";
 import { SystemSymbol } from "../SystemSymbol";
 import { MessageAvatar } from "../message/Avatar";
-
-const BackIcon = () => <SystemSymbol name="chevron-left" />;
 
 const CHAT_SEARCH_OPTIONS = {
   keys: [
@@ -28,25 +27,7 @@ const CHAT_SEARCH_OPTIONS = {
   threshold: 0.2,
 };
 
-export const CHAT_LIST_WIDTH = 320;
-const ChatListWrapper = ({ children }: React.PropsWithChildren) => {
-  return (
-    <aside
-      className="messages-sidebar"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        width: CHAT_LIST_WIDTH,
-        minWidth: CHAT_LIST_WIDTH,
-      }}
-    >
-      {children}
-    </aside>
-  );
-};
-
-const renderChat = (_index: number, chat: Chat) => (chat ? <ChatEntry chat={chat} /> : null);
+const renderChat = (_index: number, chat: Chat) => <ChatEntry chat={chat} />;
 const computeChatKey = (_index: number, chat: Chat) => chat.chat_id ?? chat.chat_guid;
 
 const VirtualizedList = React.memo(function VirtualizedList({
@@ -87,29 +68,24 @@ const WrappedBackButton = () => {
       title="Back to Messages"
       onClick={() => setIsInWrapped(false)}
     >
-      <BackIcon />
+      <SystemSymbol name="chevron-left" />
     </button>
   );
 };
 
-const NewMessageAvatar = () => (
-  <span className="new-message-avatar" aria-hidden="true">
-    <SystemSymbol name="person-fill" />
-  </span>
-);
-
 const NewMessageSidebarRow = () => {
-  const setIsComposingNewMessage = useMimessage((state) => state.setIsComposingNewMessage);
   return (
     <button
       type="button"
       className="conversation-row new-message-conversation-row is-selected"
       aria-current="page"
-      onClick={() => setIsComposingNewMessage(true)}
+      onClick={() => document.getElementById("new-message-recipient")?.focus()}
     >
       <span className="conversation-unread-indicator" aria-hidden="true" />
       <span className="conversation-avatar">
-        <NewMessageAvatar />
+        <span className="new-message-avatar" aria-hidden="true">
+          <SystemSymbol name="person-fill" />
+        </span>
       </span>
       <span className="conversation-copy">
         <span className="conversation-title-line">
@@ -121,18 +97,15 @@ const NewMessageSidebarRow = () => {
 };
 
 const deduplicateChats = (chats: Chat[]) => {
-  const toExclude = new Set<number>();
   const seenChatIds = new Set<number>();
   const deduplicated: Chat[] = [];
   for (const chat of chats) {
-    if (!chat || chat.chat_id === null || toExclude.has(chat.chat_id) || seenChatIds.has(chat.chat_id)) {
+    if (chat.chat_id === null || seenChatIds.has(chat.chat_id)) {
       continue;
     }
     seenChatIds.add(chat.chat_id);
     for (const id of chat.sameParticipantChatIds || []) {
-      if (id !== chat.chat_id) {
-        toExclude.add(id);
-      }
+      seenChatIds.add(id);
     }
     deduplicated.push(chat);
   }
@@ -147,40 +120,23 @@ const chatMatchesPinnedIdentifier = (chat: Chat, normalizedIdentifier: string) =
     .some((identifier) => normalizeConversationIdentifier(identifier) === normalizedIdentifier);
 
 export const ChatList = React.memo(function ChatList() {
-  const { data } = useChatList();
+  const data = useChatList();
   const search = useMimessage((state) => state.search);
   const chatId = useMimessage((state) => state.chatId);
   const setChatId = useMimessage((state) => state.setChatId);
-  const setGlobalSearch = useMimessage((state) => state.setGlobalSearch);
-  const setMessageIdToBringToFocus = useMimessage((state) => state.setMessageIdToBringToFocus);
-  const setSearch = useMimessage((state) => state.setSearch);
-  const setSelectedSearchMessageId = useMimessage((state) => state.setSelectedSearchMessageId);
   const isInWrapped = useMimessage((state) => state.isInWrapped);
   const isComposingNewMessage = useMimessage((state) => state.isComposingNewMessage);
-  const setIsComposingNewMessage = useMimessage((state) => state.setIsComposingNewMessage);
   const [conversationFilter, setConversationFilter] = useState<ConversationListFilter>("all");
-  const [pinnedIdentifiers, setPinnedIdentifiers] = useState<string[]>([]);
-  useEffect(() => {
-    let cancelled = false;
-    void global.ipcRenderer
-      .invoke("getPinnedConversationIdentifiers")
-      .then((identifiers: unknown) => {
-        if (!cancelled && Array.isArray(identifiers)) {
-          setPinnedIdentifiers(
-            identifiers.filter((identifier): identifier is string => typeof identifier === "string"),
-          );
-        }
-      })
-      .catch((error) => console.error("Unable to load pinned conversations", error));
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-  const fuse = useMemo(() => new Fuse<Chat>(data || [], CHAT_SEARCH_OPTIONS), [data]);
-  const allChats = useMemo(() => deduplicateChats(data || []), [data]);
+  const { data: pinnedIdentifiers } = useQuery<string[]>({
+    queryKey: ["pinnedConversations"],
+    queryFn: () => global.ipcRenderer.invoke("getPinnedConversationIdentifiers"),
+  });
+  const searching = Boolean(search && !isInWrapped);
+  const fuse = useMemo(() => (searching && data ? new Fuse<Chat>(data, CHAT_SEARCH_OPTIONS) : null), [data, searching]);
+  const allChats = useMemo(() => deduplicateChats(data), [data]);
   const hasUnread = useMemo(() => allChats.some(isChatUnread), [allChats]);
   const matchingConversations = useMemo(
-    () => deduplicateChats(search ? fuse.search(search).map((result) => result.item) : []),
+    () => (search && fuse ? deduplicateChats(fuse.search(search).map((result) => result.item)) : []),
     [fuse, search],
   );
   const filteredChats = useMemo(() => {
@@ -200,7 +156,7 @@ export const ChatList = React.memo(function ChatList() {
   }, [allChats, conversationFilter]);
   const pinnedChats = useMemo(() => {
     const seen = new Set<number>();
-    return pinnedIdentifiers
+    return (pinnedIdentifiers || [])
       .map((identifier) => {
         const normalizedIdentifier = normalizeConversationIdentifier(identifier);
         const chat = allChats.find(
@@ -225,23 +181,17 @@ export const ChatList = React.memo(function ChatList() {
     const chats = isInWrapped ? allChats : filteredChats;
     return showPinnedChats ? chats.filter((chat) => !pinnedChatIds.has(chat.chat_id ?? -1)) : chats;
   }, [allChats, filteredChats, isInWrapped, pinnedChatIds, showPinnedChats]);
-  const isConversationSearchActive = Boolean(search && !isInWrapped);
 
   const selectConversationFilter = (nextFilter: ConversationListFilter) => {
     if (nextFilter === conversationFilter) {
       return;
     }
     setConversationFilter(nextFilter);
-    setSearch(null);
-    setGlobalSearch(null);
-    setMessageIdToBringToFocus(null);
-    setSelectedSearchMessageId(null);
     setChatId(null);
-    setIsComposingNewMessage(false);
   };
 
   return (
-    <ChatListWrapper>
+    <aside className="messages-sidebar">
       <header className="messages-sidebar-toolbar draggable">
         <div className="messages-sidebar-toolbar-spacer" />
         <div className="messages-sidebar-toolbar-actions">
@@ -261,13 +211,13 @@ export const ChatList = React.memo(function ChatList() {
       <div style={{ position: "relative", display: "flex", flex: "1 1 auto", minHeight: 0 }}>
         <nav
           className="recent-conversations"
-          aria-hidden={isConversationSearchActive || undefined}
+          aria-hidden={searching || undefined}
           aria-label="Conversations"
           style={{
             position: "absolute",
             inset: 0,
-            visibility: isConversationSearchActive ? "hidden" : "visible",
-            pointerEvents: isConversationSearchActive ? "none" : "auto",
+            visibility: searching ? "hidden" : "visible",
+            pointerEvents: searching ? "none" : "auto",
           }}
         >
           {isComposingNewMessage && !isInWrapped ? <NewMessageSidebarRow /> : null}
@@ -275,8 +225,7 @@ export const ChatList = React.memo(function ChatList() {
             <section className="pinned-conversations" aria-label="Pinned conversations">
               <div className="pinned-conversations-strip">
                 {pinnedChats.map((chat) => {
-                  const isSelected =
-                    chat.chat_id === chatId || Boolean(chatId && chat.sameParticipantChatIds?.includes(chatId));
+                  const isSelected = isSelectedChat(chat, chatId);
                   const contact = chat.handles.length === 1 ? chat.handles[0]?.contact : null;
                   return (
                     <button
@@ -284,13 +233,7 @@ export const ChatList = React.memo(function ChatList() {
                       className={`pinned-conversation${isSelected ? " is-selected" : ""}${isChatUnread(chat) ? " is-unread" : ""}`}
                       key={chat.chat_id}
                       aria-current={isSelected ? "page" : undefined}
-                      onClick={() => {
-                        setIsComposingNewMessage(false);
-                        setMessageIdToBringToFocus(null);
-                        setSelectedSearchMessageId(null);
-                        setChatId(chat.chat_id!);
-                        setGlobalSearch(null);
-                      }}
+                      onClick={() => setChatId(chat.chat_id)}
                     >
                       {chat.text ? <span className="pinned-conversation-preview">{chat.text}</span> : null}
                       <span className="pinned-conversation-avatar">
@@ -315,12 +258,12 @@ export const ChatList = React.memo(function ChatList() {
             }
           />
         </nav>
-        {isConversationSearchActive ? (
+        {searching ? (
           <div style={{ position: "absolute", inset: 0, display: "flex" }}>
             <SidebarSearchResults conversations={matchingConversations} />
           </div>
         ) : null}
       </div>
-    </ChatListWrapper>
+    </aside>
   );
 });

@@ -1,8 +1,6 @@
-import React, { useEffect, useState } from "react";
-import { useShallow } from "zustand/react/shallow";
-import { useMimessage } from "../context";
+import { useEffect, useState } from "react";
+import { updatePreferences, useMimessage } from "../context";
 import { useHasAllowedPermissions } from "../hooks/dataHooks";
-import { broadcastPreferences } from "../utils/preferences";
 import { SemanticSearchInfo } from "./chat/OpenAiKey";
 import { SystemSymbol } from "./SystemSymbol";
 
@@ -45,53 +43,17 @@ const openPrivacySettings = (pane: "contacts" | "full-disk") => {
 };
 
 export const Settings = () => {
-  const {
-    aiPersonaInstructions,
-    openAiKey,
-    relation,
-    setAiPersonaInstructions,
-    setOpenAiKey,
-    setRelation,
-    setUseSemanticSearch,
-    useSemanticSearch,
-  } = useMimessage(
-    useShallow((state) => ({
-      aiPersonaInstructions: state.aiPersonaInstructions,
-      openAiKey: state.openAiKey,
-      relation: state.relation,
-      setAiPersonaInstructions: state.setAiPersonaInstructions,
-      setOpenAiKey: state.setOpenAiKey,
-      setRelation: state.setRelation,
-      setUseSemanticSearch: state.setUseSemanticSearch,
-      useSemanticSearch: state.useSemanticSearch,
-    })),
-  );
+  const aiPersonaInstructions = useMimessage((state) => state.aiPersonaInstructions);
+  const openAiKey = useMimessage((state) => state.openAiKey);
+  const relation = useMimessage((state) => state.relation);
+  const useSemanticSearch = useMimessage((state) => state.useSemanticSearch);
   const { data: permissions } = useHasAllowedPermissions();
-  const [keyDraft, setKeyDraft] = useState("");
   const [activePane, setActivePane] = useState<SettingsPane>("general");
-
-  useEffect(() => {
-    setKeyDraft(openAiKey || "");
-  }, [openAiKey]);
 
   useEffect(() => {
     document.title = activePane === "general" ? "General" : "Privacy";
     window.resizeTo(SETTINGS_WIDTH, SETTINGS_HEIGHT[activePane]);
   }, [activePane]);
-
-  const updateKey = (draft: string) => {
-    const nextKey = draft.trim();
-    setKeyDraft(draft);
-    setOpenAiKey(nextKey || null);
-    if (nextKey) {
-      broadcastPreferences({ openAiKey: nextKey });
-    } else {
-      setUseSemanticSearch(false);
-      broadcastPreferences({ openAiKey: null, useSemanticSearch: false });
-    }
-  };
-
-  const saveKeyDraft = () => updateKey(keyDraft);
 
   return (
     <dialog
@@ -160,14 +122,11 @@ export const Settings = () => {
                     id="settings-openai-key"
                     placeholder="Not Set"
                     type="password"
-                    value={keyDraft}
-                    onChange={(event) => {
-                      updateKey(event.currentTarget.value);
-                    }}
-                    onBlur={saveKeyDraft}
+                    maxLength={500}
+                    value={openAiKey || ""}
+                    onChange={(event) => updatePreferences({ openAiKey: event.currentTarget.value.trim() || null })}
                     onKeyDown={(event) => {
                       if (event.key === "Enter") {
-                        saveKeyDraft();
                         event.currentTarget.blur();
                       }
                     }}
@@ -183,19 +142,16 @@ export const Settings = () => {
                       <input
                         checked={useSemanticSearch}
                         className="settings-checkbox"
-                        disabled={!keyDraft.trim()}
+                        disabled={!openAiKey}
                         id="settings-semantic-search"
                         type="checkbox"
-                        onChange={(event) => {
-                          setUseSemanticSearch(event.target.checked);
-                          broadcastPreferences({ useSemanticSearch: event.target.checked });
-                        }}
+                        onChange={(event) => updatePreferences({ useSemanticSearch: event.target.checked })}
                       />
                       <span>Search messages by meaning</span>
                     </label>
-                    {keyDraft.trim() ? <SemanticSearchInfo label="Set Up…" /> : null}
+                    {openAiKey ? <SemanticSearchInfo /> : null}
                   </span>
-                  {!keyDraft.trim() ? <small>Add an API key to enable semantic search.</small> : null}
+                  {!openAiKey ? <small>Add an API key to enable semantic search.</small> : null}
                 </span>
               </div>
               <div className="settings-form-divider" aria-hidden="true" />
@@ -206,10 +162,7 @@ export const Settings = () => {
                     className="settings-select"
                     id="settings-relationship"
                     value={relation}
-                    onChange={(event) => {
-                      setRelation(event.currentTarget.value);
-                      broadcastPreferences({ relation: event.currentTarget.value });
-                    }}
+                    onChange={(event) => updatePreferences({ relation: event.currentTarget.value })}
                   >
                     {RELATION_OPTIONS.map((option) => (
                       <option key={option} value={option}>
@@ -229,10 +182,7 @@ export const Settings = () => {
                     maxLength={2_000}
                     placeholder="Add custom instructions…"
                     value={aiPersonaInstructions}
-                    onChange={(event) => {
-                      setAiPersonaInstructions(event.currentTarget.value);
-                      broadcastPreferences({ aiPersonaInstructions: event.currentTarget.value });
-                    }}
+                    onChange={(event) => updatePreferences({ aiPersonaInstructions: event.currentTarget.value })}
                   />
                   <small>Optional guidance for generated replies.</small>
                 </span>
@@ -241,11 +191,9 @@ export const Settings = () => {
                 <span aria-hidden="true" />
                 <button
                   className="settings-row-button settings-remove-key"
-                  disabled={!keyDraft}
+                  disabled={!openAiKey}
                   type="button"
-                  onClick={() => {
-                    updateKey("");
-                  }}
+                  onClick={() => updatePreferences({ openAiKey: null })}
                 >
                   Remove API Key
                 </button>

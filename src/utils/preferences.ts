@@ -1,10 +1,8 @@
-export interface PreferencePatch {
-  aiPersonaInstructions?: string;
-  openAiKey?: string | null;
-  relation?: string;
-  useSemanticSearch?: boolean;
+export interface Preferences {
+  aiPersonaInstructions: string;
+  openAiKey: string | null;
+  relation: string;
+  useSemanticSearch: boolean;
 }
 
-export const broadcastPreferences = (patch: PreferencePatch) => {
-  void global.ipcRenderer.invoke("broadcastPreferences", patch);
-};
+export type PreferencePatch = Partial<Preferences>;

@@ -3,52 +3,18 @@ import "../styles/messages.css";
 
 import { register } from "../config/registerEventHandlers";
 import type { AppProps } from "next/app";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect } from "react";
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import dayjs from "dayjs";
-import duration from "dayjs/plugin/duration";
-import relativeTime from "dayjs/plugin/relativeTime";
-import timezone from "dayjs/plugin/timezone";
-import utc from "dayjs/plugin/utc";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
-import { isProd } from "../config";
-import { KeyPress } from "../utils/KeyPress";
-dayjs.extend(utc);
-dayjs.extend(timezone);
-dayjs.extend(duration);
-dayjs.extend(relativeTime);
-
-import { useDoesLocalDbExist, useHasAllowedPermissions, useInitialize, useIsInitialized } from "../hooks/dataHooks";
+import { permissionsReady, useDoesLocalDbExist, useHasAllowedPermissions, useInitialize } from "../hooks/dataHooks";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Onboarding } from "../components/Onboarding";
-import {
-  aiPersonaStorageKey,
-  openAiLocalStorageKey,
-  relationStorageKey,
-  semanticSearchStorageKey,
-  useMimessage,
-} from "../context";
+import { useMimessage } from "../context";
 import { NativeModal } from "../components/NativeModal";
 
-type QueryErrorListener = (message: string | null) => void;
-
-let latestQueryError: string | null = null;
-const queryErrorListeners = new Set<QueryErrorListener>();
-
-const publishQueryError = (message: string | null) => {
-  latestQueryError = message;
-  queryErrorListeners.forEach((listener) => listener(message));
-};
-
+const isProd = process.env.NODE_ENV === "production";
 const QueryErrorNotice = () => {
-  const [message, setMessage] = useState(latestQueryError);
-
-  useEffect(() => {
-    queryErrorListeners.add(setMessage);
-    return () => {
-      queryErrorListeners.delete(setMessage);
-    };
-  }, []);
-
+  const message = useMimessage((state) => state.notice);
   if (!message) {
     return null;
   }
@@ -57,18 +23,18 @@ const QueryErrorNotice = () => {
     <div className="app-inline-notice" role="alert">
       <strong>Couldn’t update Messages</strong>
       <span>{message}</span>
-      <button type="button" aria-label="Dismiss error" onClick={() => publishQueryError(null)}>
+      <button type="button" aria-label="Dismiss error" onClick={() => useMimessage.setState({ notice: null })}>
         Dismiss
       </button>
     </div>
   );
 };
 
-export const queryClient = new QueryClient({
+const queryClient = new QueryClient({
   queryCache: new QueryCache({
     onError: (error) => {
       console.error(error);
-      publishQueryError(error.message);
+      useMimessage.setState({ notice: error.message });
     },
   }),
   defaultOptions: {
@@ -99,7 +65,7 @@ const Initializing = ({
       : "Preparing your message history…";
 
   return (
-    <NativeModal className="setup-backdrop" open>
+    <NativeModal className="setup-backdrop">
       <dialog
         open
         className="messages-modal messages-assistant setup-modal setup-initializing"
@@ -140,99 +106,27 @@ const Initializing = ({
     </NativeModal>
   );
 };
-export const MimessageApp = ({ Component, pageProps, router }: AppProps) => {
-  const isSettingsPage = router.pathname === "/settings";
-  const { data: localDbExists } = useDoesLocalDbExist();
-  const { data: permissions } = useHasAllowedPermissions();
-  const setOpenAiKey = useMimessage((state) => state.setOpenAiKey);
-  const setAiPersonaInstructions = useMimessage((state) => state.setAiPersonaInstructions);
-  const setRelation = useMimessage((state) => state.setRelation);
-  const setUseSemanticSearch = useMimessage((state) => state.setUseSemanticSearch);
-  const hasDiskAccess = permissions?.diskAccessStatus === "authorized";
-  const hasContactsAccess = permissions?.contactsStatus === "authorized";
-  const isCheckingPrerequisites = localDbExists === undefined || permissions === undefined;
-  const canInitialize = localDbExists === true && hasDiskAccess && hasContactsAccess;
-  const { data: isInitialized } = useIsInitialized(canInitialize);
-  const { error: initializationError, mutateAsync, reset: resetInitialization } = useInitialize();
-  const initializationStarted = useRef(false);
-  const isInOnboarding = !isCheckingPrerequisites && (localDbExists === false || !hasDiskAccess || !hasContactsAccess);
-  useEffect(() => {
-    Promise.all([global.store.get(openAiLocalStorageKey), global.store.get(semanticSearchStorageKey)])
-      .then(([savedKey, semanticSearchEnabled]) => {
-        const openAiKey = typeof savedKey === "string" && savedKey.trim() ? savedKey.trim() : null;
-        setOpenAiKey(openAiKey);
-        setUseSemanticSearch(Boolean(openAiKey) && semanticSearchEnabled === true);
-      })
-      .catch((error) => console.error("Unable to restore OpenAI preferences", error));
-  }, [setOpenAiKey, setUseSemanticSearch]);
+const Messages = ({ Component, pageProps }: Pick<AppProps, "Component" | "pageProps">) => {
+  const snapshot = useDoesLocalDbExist();
+  const permissions = useHasAllowedPermissions();
+  const ready = snapshot.data === true && permissionsReady(permissions.data);
+  const initialization = useInitialize(ready);
 
-  useEffect(() => {
-    Promise.all([global.store.get(relationStorageKey), global.store.get(aiPersonaStorageKey)])
-      .then(([savedRelation, savedInstructions]) => {
-        if (typeof savedRelation === "string" && savedRelation) {
-          setRelation(savedRelation);
-        }
-        if (typeof savedInstructions === "string") {
-          setAiPersonaInstructions(savedInstructions);
-        }
-      })
-      .catch((error) => console.error("Unable to restore AI message preferences", error));
-  }, [setAiPersonaInstructions, setRelation]);
-
-  const startInitialization = useCallback(() => {
-    if (initializationStarted.current) {
-      return;
-    }
-    initializationStarted.current = true;
-    resetInitialization();
-    void mutateAsync().catch((error) => {
-      initializationStarted.current = false;
-      console.error(error);
-    });
-  }, [mutateAsync, resetInitialization]);
-
-  useEffect(() => {
-    if (!isSettingsPage && canInitialize && isInitialized === false && !initializationError) {
-      startInitialization();
-    }
-  }, [canInitialize, initializationError, isInitialized, isSettingsPage, startInitialization]);
-
-  const render = () => {
-    if (isSettingsPage) {
-      return <Component {...pageProps} />;
-    }
-    if (isCheckingPrerequisites) {
-      return <Initializing error={null} stage="checking" />;
-    }
-
-    if (isInOnboarding) {
-      return <Onboarding />;
-    }
-
-    if (isInitialized === undefined) {
-      return <Initializing error={null} stage="checking" />;
-    }
-
-    if (isInitialized === false || initializationError) {
-      return <Initializing error={initializationError} onRetry={startInitialization} />;
-    }
-    if (localDbExists === true && isInitialized) {
-      return <Component {...pageProps} />;
-    }
+  const failed = [snapshot, permissions, initialization].find((query) => query.isError && query.data === undefined);
+  if (failed) {
+    return <Initializing error={failed.error} onRetry={() => void failed.refetch()} />;
+  }
+  if (snapshot.isPending || permissions.isPending) {
     return <Initializing error={null} stage="checking" />;
-  };
-
-  return <div className={`mimessage-app-root${isProd ? " is-production" : ""}`}>{render()}</div>;
+  }
+  if (!ready) {
+    return <Onboarding />;
+  }
+  return initialization.isSuccess ? <Component {...pageProps} /> : <Initializing error={null} />;
 };
 
-export const ProvidedApp = (props: AppProps) => {
-  useEffect(() => {
-    register();
-    KeyPress.init();
-    return () => {
-      KeyPress.cleanup();
-    };
-  }, []);
+const ProvidedApp = ({ Component, pageProps, router }: AppProps) => {
+  useEffect(register, []);
 
   useEffect(() => {
     const updateWindowActivation = () => {
@@ -251,7 +145,15 @@ export const ProvidedApp = (props: AppProps) => {
     <QueryClientProvider client={queryClient}>
       <div className="mimessage-app-stack">
         <QueryErrorNotice />
-        <MimessageApp {...props} />
+        <div className={`mimessage-app-root${isProd ? " is-production" : ""}`}>
+          <ErrorBoundary>
+            {router.pathname === "/settings" ? (
+              <Component {...pageProps} />
+            ) : (
+              <Messages Component={Component} pageProps={pageProps} />
+            )}
+          </ErrorBoundary>
+        </div>
       </div>
       {!isProd && <ReactQueryDevtools />}
     </QueryClientProvider>

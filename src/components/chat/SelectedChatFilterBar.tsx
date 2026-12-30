@@ -1,4 +1,3 @@
-import React from "react";
 import { useMimessage } from "../../context";
 import { useChatById } from "../../hooks/dataHooks";
 import { MessageAvatar } from "../message/Avatar";
@@ -7,13 +6,8 @@ import { SystemSymbol } from "../SystemSymbol";
 import type { Contact } from "electron-mac-contacts";
 import { ComposeButton } from "./ComposeButton";
 
-const VideoIcon = () => <SystemSymbol name="video" />;
-
-const TinyChevronIcon = () => <SystemSymbol className="thread-toolbar-chevron" name="chevron-down" />;
-
 const getContactLocality = (contact: Contact | null | undefined) => {
-  const postalAddresses = (contact as (Contact & { postalAddresses?: string[] }) | null | undefined)?.postalAddresses;
-  const address = postalAddresses?.find((candidate) => candidate.trim());
+  const address = contact?.postalAddresses?.find((candidate) => candidate.trim());
   if (!address) {
     return null;
   }
@@ -65,7 +59,7 @@ export const SelectedChatFilterBar = ({
               <span className="thread-contact-name">{chat?.name || "Unknown"}</span>
               <span className="thread-contact-subtitle">{subtitle}</span>
             </span>
-            <TinyChevronIcon />
+            <SystemSymbol className="thread-toolbar-chevron" name="chevron-down" />
           </div>
         </button>
 
@@ -77,7 +71,7 @@ export const SelectedChatFilterBar = ({
             disabled
             title="Unavailable in Mimessage"
           >
-            <VideoIcon />
+            <SystemSymbol name="video" />
           </button>
         </div>
       </div>

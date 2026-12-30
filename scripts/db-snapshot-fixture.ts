@@ -10,6 +10,8 @@ import {
   stageDbSnapshot,
   verifyDbSnapshot,
 } from "../electron-src/data/db-file-utils";
+import { BaseDatabase } from "../electron-src/data/base-database";
+import { SQLDatabase } from "../electron-src/data/database";
 import { MessageTextIndex } from "../electron-src/data/text-index";
 
 const createMessagesFixture = (databasePath: string) => {
@@ -27,6 +29,67 @@ const createMessagesFixture = (databasePath: string) => {
   `);
   return database;
 };
+
+async function verifyLifecycle() {
+  const handles: SqliteDb.Database[] = [];
+  const setup = Promise.withResolvers<void>();
+  const db = new BaseDatabase("Lifecycle", ":memory:", (connection) => {
+    handles.push(connection);
+    return setup.promise;
+  });
+  const first = db.initialize();
+  assert.equal(first, db.initialize());
+  const closing = db.terminate();
+  assert.equal(closing, db.terminate());
+  const next = db.initialize();
+  setup.resolve();
+  await assert.rejects(first, /cancelled/);
+  await next;
+  assert.deepEqual(
+    handles.map((handle) => handle.open),
+    [false, true],
+  );
+  await db.terminate();
+  assert.equal(handles[1].open, false, "closing before the first Kysely query releases the native handle");
+}
+
+async function verifyIndexResume() {
+  const db = createMessagesFixture(":memory:");
+  try {
+    db.exec("INSERT INTO message (guid, text) VALUES ('a','first'),('b','second'),('c','third')");
+    const index = new MessageTextIndex(db, 1);
+    const building = index.start();
+    await index.stop();
+    await assert.rejects(building);
+    const partial = index.getStatus()!;
+    assert.equal(partial.lastRowId, 1);
+    assert.equal(partial.complete, false);
+    db.exec(`
+      ALTER TABLE mimessage_text_projection ADD COLUMN text_hash TEXT NOT NULL DEFAULT '';
+      UPDATE mimessage_text_index_state SET schema_version = 2;
+    `);
+    await index.start();
+    const completed = index.getStatus()!;
+    assert.equal(completed.sourceFingerprint, partial.sourceFingerprint);
+    assert.equal(completed.projectedMessageCount, 3);
+    assert.equal(
+      db.prepare("SELECT length(text_hash) FROM mimessage_text_projection WHERE message_rowid = 3").pluck().get(),
+      64,
+    );
+    await index.stop();
+    db.exec("UPDATE message_fts SET rowid = 4 WHERE rowid = 2");
+    await index.start();
+    assert.notEqual(
+      index.getStatus()!.sourceFingerprint,
+      partial.sourceFingerprint,
+      "equal counts cannot hide a missing FTS row",
+    );
+    assert.equal(db.prepare("SELECT text FROM message_fts WHERE rowid = 2").pluck().get(), "second");
+    await index.stop();
+  } finally {
+    db.close();
+  }
+}
 
 const run = async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "mimessage-snapshot-fixture-"));
@@ -95,7 +158,9 @@ const run = async () => {
     } finally {
       await discardStagedDb(unchangedStage);
     }
-    await copyDbAtPath(validPath, destinationPath);
+    await copyDbAtPath(validPath, destinationPath, async () =>
+      assert.fail("unchanged imports must keep the worker live"),
+    );
     assert.deepEqual(
       await fs.readFile(destinationPath),
       indexedBytes,
@@ -111,6 +176,15 @@ const run = async () => {
       reopened.close();
     }
 
+    const legacy = new SQLDatabase("Legacy Messages fixture", destinationPath);
+    try {
+      await legacy.initialize();
+      assert.equal((await legacy.getChatList())[0].text, "committed in WAL");
+      assert.equal((await legacy.getMessagesPage(1)).messages[0].guid, "wal-message");
+      assert.equal((await legacy.globalSearchTextBased("committed"))[0].guid, "wal-message");
+    } finally {
+      await legacy.terminate();
+    }
     validSource.pragma("wal_checkpoint(TRUNCATE)");
     const checkpointedStage = await stageDbSnapshot(validPath, destinationPath);
     try {
@@ -131,12 +205,30 @@ const run = async () => {
     } finally {
       await discardStagedDb(changedStage);
     }
+    const previousBytes = await fs.readFile(destinationPath);
+    await assert.rejects(
+      copyDbAtPath(validPath, destinationPath, async () => {
+        throw new Error("worker busy");
+      }),
+      /worker busy/,
+    );
+    assert.deepEqual(
+      await fs.readFile(destinationPath),
+      previousBytes,
+      "failed worker shutdown preserves the installed snapshot",
+    );
+    validSource.exec(
+      "CREATE VIRTUAL TABLE message_fts USING fts5(text, message_id); INSERT INTO message_fts VALUES ('out of date', 'stale')",
+    );
     await copyDbAtPath(validPath, destinationPath);
+    assert.equal(validSource.prepare("SELECT text FROM message_fts").pluck().get(), "out of date");
     const updated = new SqliteDb(destinationPath, { readonly: true });
     try {
       assert.equal(updated.prepare<[], { text: string }>("SELECT text FROM message").get()?.text, "edited in WAL");
       assert.equal(
-        updated.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'mimessage_text_index_state'").get(),
+        updated
+          .prepare("SELECT 1 FROM sqlite_schema WHERE name IN ('mimessage_text_index_state', 'message_fts')")
+          .get(),
         undefined,
         "changed source cannot inherit the previous projection or semantic identity",
       );
@@ -171,7 +263,6 @@ const run = async () => {
   }
 };
 
-void run().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+await verifyLifecycle();
+await verifyIndexResume();
+await run();

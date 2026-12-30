@@ -1,4 +1,3 @@
-import React from "react";
 import dynamic from "next/dynamic";
 import { useMimessage } from "../context";
 import { ChatList } from "./chat-list/ChatList";
@@ -30,27 +29,22 @@ const NoConversationSelected = () => (
   </main>
 );
 
-export const Home = () => {
+const ConversationPane = () => {
   const chatId = useMimessage((state) => state.chatId);
-  const isComposingNewMessage = useMimessage((state) => state.isComposingNewMessage);
-  const isInWrapped = useMimessage((state) => state.isInWrapped);
+  const composing = useMimessage((state) => state.isComposingNewMessage);
+  if (composing) {
+    return <NewMessage />;
+  }
+  return chatId === null ? <NoConversationSelected /> : <SelectedChat key={chatId} />;
+};
+
+export const Home = () => {
+  const wrapped = useMimessage((state) => state.isInWrapped);
   return (
     <div className="messages-app-shell">
       <ChatList />
-      {isInWrapped ? (
-        <SelectedWrap />
-      ) : (
-        <>
-          {isComposingNewMessage ? (
-            <NewMessage />
-          ) : chatId === null ? (
-            <NoConversationSelected />
-          ) : (
-            <SelectedChat key={chatId} />
-          )}
-          <HighlightedMessage />
-        </>
-      )}
+      {wrapped ? <SelectedWrap /> : <ConversationPane />}
+      {!wrapped && <HighlightedMessage />}
     </div>
   );
 };

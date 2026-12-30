@@ -5,14 +5,6 @@ import { useAiMessagesForChatId, useChatById, useLocalMessagesForChatId } from "
 import { OpenAiKey } from "./OpenAiKey";
 import { SystemSymbol } from "../SystemSymbol";
 
-const PlusIcon = () => <SystemSymbol name="plus" />;
-
-const ArrowUpIcon = () => <SystemSymbol name="arrow-up" />;
-
-const AudioWaveIcon = () => <SystemSymbol name="waveform" />;
-
-const EmojiIcon = () => <SystemSymbol name="face-smiling" />;
-
 const MessageAppsButton = () => {
   const [menuOpen, setMenuOpen] = React.useState(false);
   const openMenu = async () => {
@@ -37,7 +29,7 @@ const MessageAppsButton = () => {
       title="Apps"
       onClick={() => void openMenu()}
     >
-      <PlusIcon />
+      <SystemSymbol name="plus" />
     </button>
   );
 };
@@ -51,18 +43,20 @@ export const SendMessageBox = () => {
   const openAiKey = useMimessage((state) => state.openAiKey);
   const chat = useChatById(chatId);
   const canCompose = Boolean(openAiKey && chat && chat.handles.length <= 1);
-  const { data: localMessages, isLoading: isLoadingMessages } = useLocalMessagesForChatId(canCompose ? chatId : null);
+  const { history } = useLocalMessagesForChatId(canCompose ? chatId : null);
+  const localMessages = history.data?.pages.at(-1)?.messages;
   const currConvo = useAiMessagesForChatId(chatId);
 
+  const tooManyParticipants = (chat?.handles.length || 0) > 1;
+  const isDisabled = !canCompose || !localMessages || currConvo.some((message) => message.pending);
   const submit = async () => {
     const current = inputRef.current;
     const content = current?.value.trim();
-    if (!current || !content || chatId === null || !chat || !localMessages || inFlightRef.current) {
+    if (!current || !content || chatId === null || !chat || isDisabled || !localMessages || inFlightRef.current) {
       return;
     }
 
     inFlightRef.current = true;
-    const submittedChatId = chatId;
     const requestId = globalThis.crypto.randomUUID();
     const newMessage: AiMessage = { role: "user", content, date: new Date(), requestId };
     const pendingMessage: AiMessage = {
@@ -75,36 +69,25 @@ export const SendMessageBox = () => {
     current.value = "";
     current.style.height = "";
     setHasDraft(false);
-    updateConversation(submittedChatId, (conversation) => [...conversation, newMessage, pendingMessage]);
+    updateConversation(chatId, (conversation) => [...conversation, newMessage, pendingMessage]);
 
-    let responseMessage: AiMessage;
+    let response: Pick<AiMessage, "content" | "role"> | null = null;
     try {
       const { default: openai } = await import("../../utils/openai");
-      const prompts = openai.generatePrompts(newMessage, currConvo, localMessages, chat);
-      const response = await openai.runCompletion(prompts);
-      responseMessage = {
-        ...(response || {
-          role: "assistant",
-          content: "I'm sorry, I don't know how to respond to that.",
-          errored: true,
-        }),
-        date: new Date(),
-        requestId,
-      } as AiMessage;
-    } catch (error) {
-      console.error(error);
-      responseMessage = {
-        role: "assistant",
-        content: "I'm sorry, I don't know how to respond to that.",
-        date: new Date(),
-        errored: true,
-        requestId,
-      };
+      response = await openai.runCompletion(openai.generatePrompts(newMessage, currConvo, localMessages, chat));
+    } catch {
+      console.error("Couldn’t generate an AI reply.");
     } finally {
       inFlightRef.current = false;
     }
 
-    updateConversation(submittedChatId, (conversation) =>
+    const responseMessage: AiMessage = {
+      ...pendingMessage,
+      date: new Date(),
+      pending: false,
+      ...(response ?? { content: "I'm sorry, I don't know how to respond to that.", errored: true }),
+    };
+    updateConversation(chatId, (conversation) =>
       conversation.map((message) =>
         message.requestId === requestId && message.role === "assistant" ? responseMessage : message,
       ),
@@ -112,7 +95,7 @@ export const SendMessageBox = () => {
   };
 
   const handleShortcuts = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
+    if (event.key === "Enter" && !event.nativeEvent.isComposing && !event.shiftKey && !event.altKey) {
       event.preventDefault();
       void submit();
     }
@@ -122,9 +105,6 @@ export const SendMessageBox = () => {
     return null;
   }
 
-  const isAwaitingResponse = currConvo.some((message) => message.pending);
-  const tooManyParticipants = (chat?.handles.length || 0) > 1;
-  const isDisabled = !chat || tooManyParticipants || isLoadingMessages || isAwaitingResponse;
   if (!openAiKey) {
     return (
       <footer className="message-composer message-composer--setup" aria-label="Message composer">
@@ -160,11 +140,11 @@ export const SendMessageBox = () => {
             disabled={isDisabled}
             onClick={() => void submit()}
           >
-            <ArrowUpIcon />
+            <SystemSymbol name="arrow-up" />
           </button>
         ) : (
           <span className="message-composer-audio-icon" aria-hidden="true">
-            <AudioWaveIcon />
+            <SystemSymbol name="waveform" />
           </span>
         )}
       </div>
@@ -178,7 +158,7 @@ export const SendMessageBox = () => {
           void global.ipcRenderer.invoke("showEmojiPanel");
         }}
       >
-        <EmojiIcon />
+        <SystemSymbol name="face-smiling" />
       </button>
     </footer>
   );

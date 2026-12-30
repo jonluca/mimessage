@@ -1,66 +1,21 @@
 import React, { useRef, useState } from "react";
 import type { Message } from "../../interfaces";
 import { useMimessage } from "../../context";
-import { MessageBubbleText } from "./MessageBubble";
-import { useHomeDir, useOpenFileAtLocation } from "../../hooks/dataHooks";
+import { MessageBubbleText } from "./MessageBubbleText";
+import { openFileAtLocation } from "../../hooks/dataHooks";
+import {
+  attachmentUrl,
+  getExternalHttpUrl,
+  getFileExtension,
+  getFileLabel,
+  isPluginPayloadAttachment,
+  isImageFile,
+  isVideoFile,
+} from "../../utils/attachments";
 import { SystemSymbol } from "../SystemSymbol";
 
-const VIDEO_TYPES = new Set(["3gp", "avi", "m4v", "mov", "mp4", "webm"]);
-const IMAGE_TYPES = new Set([
-  "bmp",
-  "gif",
-  "heic",
-  "heics",
-  "heif",
-  "ico",
-  "jpeg",
-  "jpg",
-  "png",
-  "svg",
-  "tif",
-  "tiff",
-  "webp",
-]);
 const AUDIO_TYPES = new Set(["aac", "aif", "aiff", "amr", "caf", "flac", "m4a", "mp3", "ogg", "wav"]);
-const CONTACT_TYPES = new Set(["loc.vcf", "vcf"]);
 const audioWaveBars = Array.from({ length: 24 }, (_, index) => index);
-
-export const getExternalHttpUrl = (value: string | null) => {
-  if (!value) {
-    return null;
-  }
-  const trimmed = value.trim();
-  if (!URL.canParse(trimmed)) {
-    return null;
-  }
-  try {
-    const url = new URL(trimmed);
-    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
-  } catch {
-    return null;
-  }
-};
-
-const encodePath = (value: string) => value.split("/").map(encodeURIComponent).join("/");
-
-const getExtension = (message: Message) => {
-  const candidate = message.transfer_name || message.filename || "";
-  const leaf = candidate.split("/").at(-1) || "";
-  const lower = leaf.toLocaleLowerCase();
-  return lower.endsWith(".loc.vcf") ? "loc.vcf" : lower.split(".").at(-1) || "";
-};
-
-export const isPluginPayloadAttachment = (message: Pick<Message, "filename" | "transfer_name">) =>
-  (message.transfer_name || message.filename || "").toLocaleLowerCase().endsWith(".pluginpayloadattachment");
-
-const getFileName = (message: Message) => {
-  const candidate = message.transfer_name || message.filename?.split("/").at(-1) || "Attachment";
-  try {
-    return decodeURIComponent(candidate);
-  } catch {
-    return candidate;
-  }
-};
 
 const formatDuration = (seconds: number) => {
   if (!Number.isFinite(seconds) || seconds < 0) {
@@ -91,19 +46,6 @@ const LinkGlyph = () => (
 
 const FinderArrow = () => <SystemSymbol className="attachment-card-arrow" name="arrow-up-right" />;
 
-const getAttachmentSource = (message: Message, homedir: string | null | undefined) => {
-  const originalPath = message.filename || "";
-  const absolutePath = originalPath.startsWith("~/")
-    ? homedir
-      ? `${homedir}${originalPath.slice(1)}`
-      : ""
-    : originalPath;
-  return {
-    absolutePath,
-    source: absolutePath ? `mimessage-asset://${encodePath(absolutePath)}` : "",
-  };
-};
-
 const AttachmentLinkCard = ({ expanded, previewSrc, url }: { expanded: boolean; previewSrc?: string; url: URL }) => {
   const host = url.hostname.replace(/^www\./u, "");
   const detail = url.pathname === "/" ? "Website" : url.pathname;
@@ -129,25 +71,19 @@ const AttachmentLinkCard = ({ expanded, previewSrc, url }: { expanded: boolean; 
 export const RichLinkAttachmentView = ({
   attachments,
   message,
-  recalcSize,
+  url,
 }: {
+  url: URL;
   attachments: Message[];
   message: Message;
-  recalcSize?: () => void | undefined;
 }) => {
-  const { data: homedir } = useHomeDir();
   const [heroFailed, setHeroFailed] = useState(false);
   const metadata = message.link_metadata;
-  const url = getExternalHttpUrl(metadata?.originalUrl || message.text);
-  if (!url) {
-    return <AttachmentView message={message} recalcSize={recalcSize} />;
-  }
-
   const pluginAttachments = attachments.filter(isPluginPayloadAttachment);
   const iconAttachment = pluginAttachments[metadata?.iconAttachmentIndex ?? 0];
   const imageAttachment = pluginAttachments[metadata?.imageAttachmentIndex ?? 1];
-  const iconSource = iconAttachment ? getAttachmentSource(iconAttachment, homedir).source : "";
-  const imageSource = imageAttachment ? getAttachmentSource(imageAttachment, homedir).source : "";
+  const iconSource = iconAttachment ? attachmentUrl(iconAttachment) : "";
+  const imageSource = imageAttachment ? attachmentUrl(imageAttachment) : "";
   const host = url.hostname.replace(/^www\./u, "");
   const title = metadata?.title || host;
 
@@ -166,11 +102,7 @@ export const RichLinkAttachmentView = ({
             className="attachment-rich-link-image"
             decoding="async"
             src={imageSource}
-            onError={() => {
-              setHeroFailed(true);
-              recalcSize?.();
-            }}
-            onLoad={recalcSize}
+            onError={() => setHeroFailed(true)}
           />
         ) : (
           <span className="attachment-rich-link-fallback" aria-hidden="true">
@@ -239,10 +171,9 @@ interface AttachmentAudioCardProps {
   fallback: React.ReactNode;
   fileName: string;
   filename: string;
-  recalcSize?: () => void;
 }
 
-const AttachmentAudioCard = ({ expanded, fallback, fileName, filename, recalcSize }: AttachmentAudioCardProps) => {
+const AttachmentAudioCard = ({ expanded, fallback, fileName, filename }: AttachmentAudioCardProps) => {
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -263,7 +194,6 @@ const AttachmentAudioCard = ({ expanded, fallback, fileName, filename, recalcSiz
         await audio.play();
       } catch {
         setLoadFailed(true);
-        recalcSize?.();
       }
     } else {
       audio.pause();
@@ -291,18 +221,11 @@ const AttachmentAudioCard = ({ expanded, fallback, fileName, filename, recalcSiz
         ref={audioRef}
         preload="metadata"
         src={filename}
-        onDurationChange={(event) => {
-          setDuration(event.currentTarget.duration);
-          recalcSize?.();
-        }}
-        onEnded={() => setPlaying(false)}
-        onError={() => {
-          setLoadFailed(true);
-          recalcSize?.();
-        }}
+        onDurationChange={(event) => setDuration(event.currentTarget.duration)}
+        onError={() => setLoadFailed(true)}
         onPause={() => setPlaying(false)}
         onPlay={() => setPlaying(true)}
-        onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
+        onTimeUpdate={(event) => setCurrentTime(Math.floor(event.currentTarget.currentTime))}
       />
     </div>
   );
@@ -316,7 +239,6 @@ interface AttachmentVisualAssetProps {
   filename: string;
   isImage: boolean;
   message: Message;
-  recalcSize?: () => void;
 }
 
 const AttachmentVisualAsset = ({
@@ -327,159 +249,100 @@ const AttachmentVisualAsset = ({
   filename,
   isImage,
   message,
-  recalcSize,
 }: AttachmentVisualAssetProps) => {
-  const videoRef = useRef<HTMLVideoElement>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const setHighlightedMessage = useMimessage((state) => state.setHighlightedMessage);
-  const markLoadFailed = () => {
-    setLoadFailed(true);
-    recalcSize?.();
-  };
-
   if (loadFailed) {
     return fallback;
   }
-  if (isImage) {
-    if (expanded) {
-      return (
-        <img
-          alt={fileName}
-          className="attachment-asset attachment-image is-expanded"
-          decoding="async"
-          src={filename}
-          onError={markLoadFailed}
-          onLoad={recalcSize}
-        />
-      );
-    }
-    return (
-      <button
-        aria-label={`Preview ${fileName}`}
-        className="attachment-visual-button"
-        type="button"
-        onClick={() => setHighlightedMessage(message)}
-      >
-        <img
-          alt=""
-          className="attachment-asset attachment-image"
-          decoding="async"
-          loading="lazy"
-          src={filename}
-          onError={markLoadFailed}
-          onLoad={recalcSize}
-        />
-        {fileType === "gif" ? <span className="attachment-format-badge">GIF</span> : null}
-      </button>
-    );
-  }
+
+  const mediaProps = {
+    className: `attachment-asset attachment-${isImage ? "image" : "video"}${expanded ? " is-expanded" : ""}`,
+    src: filename,
+    onError: () => setLoadFailed(true),
+  };
+  const media = isImage ? (
+    <img {...mediaProps} alt={expanded ? fileName : ""} decoding="async" loading={expanded ? "eager" : "lazy"} />
+  ) : (
+    <video
+      {...mediaProps}
+      aria-hidden={!expanded}
+      muted={!expanded}
+      controls={expanded}
+      playsInline
+      preload="metadata"
+      crossOrigin={expanded ? undefined : "anonymous"}
+    />
+  );
   if (expanded) {
-    return (
-      <video
-        className="attachment-asset attachment-video is-expanded"
-        controls
-        playsInline
-        preload="metadata"
-        ref={videoRef}
-        src={filename}
-        onError={markLoadFailed}
-        onLoadedMetadata={recalcSize}
-      />
-    );
+    return media;
   }
   return (
     <button
       aria-label={`Preview ${fileName}`}
       className="attachment-visual-button"
       type="button"
-      onClick={() => setHighlightedMessage(message)}
+      onClick={() => useMimessage.getState().setHighlightedMessage(message)}
     >
-      <video
-        aria-hidden="true"
-        className="attachment-asset attachment-video"
-        crossOrigin="anonymous"
-        muted
-        playsInline
-        preload="metadata"
-        ref={videoRef}
-        src={filename}
-        onError={markLoadFailed}
-        onLoadedMetadata={recalcSize}
-      />
-      <span aria-hidden="true" className="attachment-video-play">
-        <SystemSymbol name="play-fill" />
-      </span>
+      {media}
+      {!isImage ? (
+        <span aria-hidden="true" className="attachment-video-play">
+          <SystemSymbol name="play-fill" />
+        </span>
+      ) : fileType === "gif" ? (
+        <span className="attachment-format-badge">GIF</span>
+      ) : null}
     </button>
   );
 };
 
-export const AttachmentView = ({
-  expanded = false,
-  message,
-  recalcSize,
-}: {
-  expanded?: boolean;
-  recalcSize?: () => void | undefined;
-  message: Message;
-}) => {
-  const { data: homedir } = useHomeDir();
-  const openFileAtLocation = useOpenFileAtLocation();
-  const { absolutePath, source: filename } = getAttachmentSource(message, homedir);
-  const fileType = getExtension(message);
-  const fileName = getFileName(message);
+export const AttachmentView = ({ expanded = false, message }: { expanded?: boolean; message: Message }) => {
+  const filename = attachmentUrl(message);
+  const fileType = getFileExtension(message);
+  const fileName = getFileLabel(message);
   const mimeType = message.mime_type?.toLocaleLowerCase() || "";
-  const isVideo = mimeType.startsWith("video/") || VIDEO_TYPES.has(fileType);
-  const isImage = mimeType.startsWith("image/") || IMAGE_TYPES.has(fileType);
+  const isVideo = isVideoFile(message, fileType);
+  const isImage = isImageFile(message, fileType);
   const isAudio = mimeType.startsWith("audio/") || AUDIO_TYPES.has(fileType);
-  const isContact = mimeType.includes("vcard") || CONTACT_TYPES.has(fileType);
+  const isContact = mimeType.includes("vcard") || fileType === "vcf";
   const isPdf = mimeType === "application/pdf" || fileType === "pdf";
   const isPluginPayload = fileType === "pluginpayloadattachment";
   const externalUrl = getExternalHttpUrl(message.text);
 
-  const fileCard = (missing = false) => (
+  const fileCard = (
     <AttachmentFileCard
-      available={Boolean(absolutePath) && !isPluginPayload}
+      available={Boolean(filename) && !isPluginPayload}
       expanded={expanded}
       fileName={fileName}
       fileType={fileType}
       isContact={isContact}
       isPdf={isPdf}
       mimeType={mimeType}
-      missing={missing}
+      missing={!filename}
       onReveal={() => {
-        if (absolutePath) {
-          void openFileAtLocation(absolutePath);
+        if (message.filename) {
+          void openFileAtLocation(message.filename);
         }
       }}
     />
   );
 
-  let content: React.ReactNode = fileCard(!filename);
+  let content: React.ReactNode = fileCard;
   if (externalUrl && (!filename || isPluginPayload)) {
     content = (
       <AttachmentLinkCard expanded={expanded} previewSrc={isPluginPayload ? filename : undefined} url={externalUrl} />
     );
   } else if (isAudio && filename) {
-    content = (
-      <AttachmentAudioCard
-        expanded={expanded}
-        fallback={fileCard()}
-        fileName={fileName}
-        filename={filename}
-        recalcSize={recalcSize}
-      />
-    );
+    content = <AttachmentAudioCard expanded={expanded} fallback={fileCard} fileName={fileName} filename={filename} />;
   } else if ((isImage || isVideo) && filename) {
     content = (
       <AttachmentVisualAsset
         expanded={expanded}
-        fallback={fileCard()}
+        fallback={fileCard}
         fileName={fileName}
         fileType={fileType}
         filename={filename}
         isImage={isImage}
         message={message}
-        recalcSize={recalcSize}
       />
     );
   }

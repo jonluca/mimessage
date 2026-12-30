@@ -1,207 +1,109 @@
-import type { ModuleThread, ThreadsWorkerOptions } from "electron-worker-threads";
+import type { ModuleThread } from "electron-worker-threads";
 import { spawn, Thread, Worker } from "electron-worker-threads";
-import SqliteDb from "better-sqlite3";
 import type { SQLDatabase } from "../data/database";
-import { invalidateMessageTextIndex } from "../data/text-index";
 import { handleIpc } from "../ipc/ipc";
 import db from "../data/database";
-import {
-  discardStagedDb,
-  installDbSnapshot,
-  isUnchangedDbSnapshot,
-  localDbExists,
-  stageDbSnapshot,
-} from "../data/db-file-utils";
+import { copyDbAtPath, localDbExists } from "../data/db-file-utils";
 import isDev from "electron-is-dev";
 import logger from "../utils/logger";
 import type { EmbeddingsDatabase } from "../data/embeddings-database";
 import embeddingsDb from "../data/embeddings-database";
 import { appMessagesDbCopy, messagesDb } from "../utils/constants";
 
-type WorkerType<T> = {
-  [P in keyof T]: T[P] extends (...args: infer A) => infer R ? (...args: A) => Promise<R> : never;
-};
-
 const DATABASE_IPC_METHODS = [
   "initialize",
   "getChatList",
   "getEarliestMessageDate",
-  "getMessagesForChatId",
   "getMessagesPage",
   "searchMessagesForChatId",
   "calculateWrappedStats",
   "calculateSlowWrappedStats",
-] as const satisfies ReadonlyArray<keyof WorkerType<SQLDatabase>>;
+] as const satisfies ReadonlyArray<keyof ModuleThread<SQLDatabase>>;
 
 class DbWorker {
-  worker!: WorkerType<SQLDatabase> | SQLDatabase;
-  embeddingsWorker!: WorkerType<EmbeddingsDatabase> | EmbeddingsDatabase;
-  private usesThreadWorkers = false;
-  private copyPromise: Promise<void> | undefined;
+  worker!: ModuleThread<SQLDatabase>;
+  embeddingsWorker!: ModuleThread<EmbeddingsDatabase>;
+  private readonly usesThreadWorkers = !isDev || !!process.env.DEV_WORKERS;
+  private copyPromise?: Promise<void>;
+  private copySource?: string;
 
-  private spawnDatabaseWorker = () => {
-    const opts: ThreadsWorkerOptions = { asar: true };
-    return spawn<WorkerType<SQLDatabase>>(new Worker("workers/worker.js", opts));
-  };
-
-  private spawnEmbeddingsWorker = () => {
-    const opts: ThreadsWorkerOptions = { asar: true };
-    return spawn<WorkerType<EmbeddingsDatabase>>(new Worker("workers/embeddings-worker.js", opts));
-  };
+  private spawnDatabaseWorker = () => spawn<SQLDatabase>(new Worker("workers/worker.js", { asar: true }));
 
   startWorker = async () => {
-    if (isDev && !process.env.DEV_WORKERS) {
-      this.usesThreadWorkers = false;
-      logger.info("Using main thread for DB");
+    if (!this.usesThreadWorkers) {
       this.worker = db;
       this.embeddingsWorker = embeddingsDb;
       return;
     }
-    this.usesThreadWorkers = true;
     [this.worker, this.embeddingsWorker] = await Promise.all([
       this.spawnDatabaseWorker(),
-      this.spawnEmbeddingsWorker(),
+      spawn<EmbeddingsDatabase>(new Worker("workers/embeddings-worker.js", { asar: true })),
     ]);
   };
 
   stopWorker = async () => {
-    const databaseWorker = this.worker;
-    const embeddingsWorker = this.embeddingsWorker;
-    await Promise.allSettled([databaseWorker?.terminate(), embeddingsWorker?.terminate()]);
-    if (this.usesThreadWorkers) {
-      await Promise.allSettled([
-        databaseWorker ? Thread.terminate(databaseWorker as ModuleThread<WorkerType<SQLDatabase>>) : Promise.resolve(),
-        embeddingsWorker
-          ? Thread.terminate(embeddingsWorker as ModuleThread<WorkerType<EmbeddingsDatabase>>)
-          : Promise.resolve(),
-      ]);
-    }
+    await this.copyPromise?.catch(() => undefined);
+    await Promise.allSettled([this.stop(this.worker), this.stop(this.embeddingsWorker)]);
   };
 
-  private stopDatabaseForRefresh = async () => {
-    const databaseWorker = this.worker;
-    let gracefulTerminationError: unknown;
-    try {
-      await databaseWorker.terminate();
-    } catch (error) {
-      gracefulTerminationError = error;
-    }
-    if (this.usesThreadWorkers) {
-      try {
-        await Thread.terminate(databaseWorker as ModuleThread<WorkerType<SQLDatabase>>);
-      } catch (error) {
-        throw new AggregateError(
-          [gracefulTerminationError, error].filter((value) => value !== undefined),
-          "Failed to terminate the Messages database worker before refresh",
-        );
-      }
-      if (gracefulTerminationError) {
-        logger.error("Messages database cleanup reported an error; the worker thread was force-terminated");
-        logger.error(
-          gracefulTerminationError instanceof Error ? gracefulTerminationError : String(gracefulTerminationError),
-        );
-      }
+  private async stop(worker: typeof this.worker | typeof this.embeddingsWorker) {
+    if (!worker) {
       return;
     }
-    if (gracefulTerminationError) {
-      throw gracefulTerminationError;
-    }
-  };
-
-  private startDatabaseAfterRefresh = async () => {
-    const nextWorker = this.usesThreadWorkers ? await this.spawnDatabaseWorker() : db;
     try {
-      await nextWorker.initialize();
+      await worker.terminate();
     } catch (error) {
-      if (this.usesThreadWorkers) {
-        try {
-          await Thread.terminate(nextWorker as ModuleThread<WorkerType<SQLDatabase>>);
-        } catch (terminationError) {
-          throw new AggregateError(
-            [error, terminationError],
-            "Messages database initialization failed and its worker could not be terminated",
-          );
-        }
+      if (!this.usesThreadWorkers) {
+        throw error;
       }
-      throw error;
+      logger.warn(`Database cleanup failed, forcing thread termination: ${String(error)}`);
     }
-    this.worker = nextWorker;
-  };
-
-  private invalidateInstalledTextIndex = () => {
-    const installedDatabase = new SqliteDb(appMessagesDbCopy, { fileMustExist: true });
-    try {
-      invalidateMessageTextIndex(installedDatabase);
-    } finally {
-      installedDatabase.close();
+    // A replacement snapshot must never be installed while the old worker
+    // can still access the file. Propagate any thread termination failure.
+    if (this.usesThreadWorkers) {
+      await Thread.terminate(worker);
     }
-  };
+  }
 
   setupHandlers() {
     for (const method of DATABASE_IPC_METHODS) {
-      handleIpc(method, (...args: unknown[]) => {
+      handleIpc(method, async (...args: unknown[]) => {
+        await this.copyPromise;
         const handler = this.worker[method] as (...handlerArgs: unknown[]) => unknown;
         return handler(...args);
       });
     }
 
-    handleIpc("doesLocalDbCopyExist", this.doesLocalDbCopyExist);
-    handleIpc("isInitialized", this.isInitialized);
-    handleIpc("copyLocalDb", this.copyLocalDb);
-    handleIpc("embeddingsCacheSize", this.embeddingsWorker.embeddingsCacheSize);
+    handleIpc("doesLocalDbCopyExist", () => !this.copyPromise && localDbExists());
+    handleIpc("copyLocalDb", () => this.copyLocalDbFromPath());
   }
-  isCopying = false;
-  doesLocalDbCopyExist = async () => {
-    return !this.isCopying && localDbExists();
-  };
-  isInitialized = async () => {
-    return !this.isCopying && this.worker.isDbInitialized();
-  };
 
   private performLocalDbCopy = async (sourcePath: string) => {
-    let stagedPath: string | undefined;
-    let databaseStopped = false;
-    this.isCopying = true;
-    logger.info("Initiating WAL-safe local DB snapshot");
+    let stopped = false;
     try {
-      stagedPath = await stageDbSnapshot(sourcePath);
-      if (await isUnchangedDbSnapshot(stagedPath)) {
-        logger.info("Messages snapshot is unchanged; preserving the installed database and search indexes");
-        return;
-      }
-      await this.stopDatabaseForRefresh();
-      databaseStopped = true;
-      await installDbSnapshot(stagedPath);
-      stagedPath = undefined;
-      this.invalidateInstalledTextIndex();
-      await this.startDatabaseAfterRefresh();
-      databaseStopped = false;
-      logger.info("Local DB snapshot installed and database reopened");
+      await copyDbAtPath(sourcePath, appMessagesDbCopy, async () => {
+        await this.stop(this.worker);
+        stopped = true;
+      });
     } finally {
-      if (stagedPath) {
-        await discardStagedDb(stagedPath);
+      if (stopped) {
+        // Reopen the previous copy after a failed rename, or the new one on
+        // success. Keep the new worker reachable even if setup needs a retry.
+        this.worker = this.usesThreadWorkers ? await this.spawnDatabaseWorker() : db;
+        await this.worker.initialize();
       }
-      if (databaseStopped) {
-        try {
-          await this.startDatabaseAfterRefresh();
-        } catch (error) {
-          logger.error(`Failed to reopen Messages database after refresh: ${String(error)}`);
-        }
-      }
-      this.isCopying = false;
     }
   };
 
   copyLocalDbFromPath = (sourcePath = messagesDb) => {
-    this.copyPromise ??= this.performLocalDbCopy(sourcePath).finally(() => {
+    if (this.copyPromise && sourcePath !== this.copySource) {
+      return Promise.reject(new Error("Another Messages library is already being imported"));
+    }
+    this.copySource = sourcePath;
+    return (this.copyPromise ??= this.performLocalDbCopy(sourcePath).finally(() => {
       this.copyPromise = undefined;
-    });
-    return this.copyPromise;
-  };
-  copyLocalDb = () => this.copyLocalDbFromPath();
-  localDbExists = async () => {
-    return localDbExists();
+      this.copySource = undefined;
+    }));
   };
 }
-const dbWorker = new DbWorker();
-export default dbWorker;
+export default new DbWorker();

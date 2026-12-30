@@ -48,13 +48,12 @@ const run = async () => {
       message_date INTEGER
     );
   `);
-  fixture.prepare("INSERT INTO chat (ROWID, guid) VALUES (?, ?)").run(1, "chat-one");
-  fixture.prepare("INSERT INTO chat (ROWID, guid) VALUES (?, ?)").run(2, "chat-two");
-  fixture.prepare("INSERT INTO chat (ROWID, guid) VALUES (?, ?)").run(3, "chat-three");
-  fixture.prepare("INSERT INTO chat (ROWID, guid) VALUES (?, ?)").run(4, "chat-four");
-  fixture.prepare("INSERT INTO chat (ROWID, guid) VALUES (?, ?)").run(5, "chat-five");
-  fixture.prepare("INSERT INTO handle (ROWID, id, service) VALUES (?, ?, ?)").run(1, "one@example.com", "iMessage");
-  fixture.prepare("INSERT INTO handle (ROWID, id, service) VALUES (?, ?, ?)").run(2, "two@example.com", "iMessage");
+  fixture.exec(`
+    INSERT INTO chat (ROWID, guid) VALUES
+      (1,'chat-one'), (2,'chat-two'), (3,'chat-three'), (4,'chat-four'), (5,'chat-five');
+    INSERT INTO handle (ROWID, id, service) VALUES
+      (1,'one@example.com','iMessage'), (2,'two@example.com','iMessage');
+  `);
 
   const insertMessage = fixture.prepare(
     `INSERT INTO message (guid, text, attributedBody, item_type, associated_message_type, handle_id, date, is_from_me)
@@ -102,6 +101,16 @@ const run = async () => {
   const database = new SQLDatabase("Wrapped fixture", databasePath);
   try {
     await database.initialize();
+    const wrappedText = await database.calculateSlowWrappedStats(2024, [1]);
+    assert.ok(
+      wrappedText.topOneHundred.some(([text]) => text === "start-boundary"),
+      "Wrapped text statistics include the message exactly at the start of the year",
+    );
+    assert.equal(
+      wrappedText.topOneHundred.some(([text]) => text === "next-year-boundary"),
+      false,
+      "Wrapped text statistics exclude the next year's start boundary",
+    );
     const allTime = await database.calculateWrappedStats(0, [1]);
     assert.deepEqual(allTime.chartStats.byYear, [
       { year: 2024, count: 4 },
@@ -117,6 +126,14 @@ const run = async () => {
       6,
       "undated sent or received rows remain part of the overall message total",
     );
+    assert.deepEqual(allTime.chatInteractions, {
+      received: [{ chat_id: 1, message_count: 5 }],
+      sent: [{ chat_id: 1, message_count: 1 }],
+    });
+    assert.deepEqual(allTime.lateNightInteractions, {
+      received: [{ chat_id: 1, message_count: 3 }],
+      sent: [{ chat_id: 1, message_count: 1 }],
+    });
     assert.equal(allTime.chartStats.byMonth.length, 12);
     assert.equal(allTime.chartStats.byMonth[0], 2, "January should include both dated year boundaries");
     assert.equal(allTime.chartStats.byMonth[2], 2);
@@ -164,7 +181,4 @@ const run = async () => {
   }
 };
 
-void run().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+await run();

@@ -1,22 +1,20 @@
-import "./utils/dns-cache";
 import { app, Menu, nativeTheme, Notification, protocol, shell, systemPreferences } from "electron";
 
-// Global imports to monkeypatch/polyfill/register
+// Register IPC handlers before creating any windows.
 import "./semantic-search/semantic-search";
 import "./ipc/ipc";
 import "./options";
 import "./ipc/ipc-onboarding";
-// normal imports
-import type { CustomScheme } from "electron";
 import isDev from "electron-is-dev";
-import { getDeferred, installExtensions, showApp, showErrorAlert } from "./utils/util";
+import { installExtensions, showErrorAlert } from "./utils/util";
+import { showApp } from "./window/main-window";
 import registerContextMenu from "electron-context-menu";
 import { getMenu } from "./window/menu";
 
-import { mainAppIconDevPng } from "./constants";
+import { mainAppIcon } from "./constants";
 import logger, { logPath, logStream } from "./utils/logger";
-import { setupRouteHandlers } from "./utils/routes";
-import { DESKTOP_VERSION } from "./versions";
+import { setupRouteHandlers, isApplicationUrl } from "./utils/routes";
+import { setTimeout as delay } from "node:timers/promises";
 import { autoUpdater } from "electron-updater";
 import dbWorker from "./workers/database-worker";
 
@@ -29,11 +27,6 @@ registerContextMenu({
   showSaveLinkAs: true,
 });
 
-// Keep a global reference of the window object, if you don't, the window will
-// be closed automatically when the JavaScript object is garbage collected.
-export const windows: Electron.BrowserWindow[] = [];
-
-let errorTries = 0;
 const MAX_ERROR_TRIES = 5;
 
 const syncNativeThemeWithSystem = () => {
@@ -55,29 +48,10 @@ const syncNativeThemeWithSystem = () => {
 
 syncNativeThemeWithSystem();
 
-const isApplicationUrl = (rawUrl: string) => {
-  try {
-    const url = new URL(rawUrl);
-    if (isDev) {
-      return url.origin === "http://localhost:3020";
-    }
-    return url.protocol === "mimessage-app:" && url.host === "app" && !url.username && !url.password;
-  } catch {
-    return false;
-  }
-};
-
-const isSafeExternalUrl = (rawUrl: string) => {
-  try {
-    return ["http:", "https:", "mailto:"].includes(new URL(rawUrl).protocol);
-  } catch {
-    return false;
-  }
-};
-
 const openSafeExternalUrl = (rawUrl: string) => {
-  if (!isSafeExternalUrl(rawUrl)) {
-    logger.warn(`Blocked external URL with unsupported protocol: ${rawUrl}`);
+  const url = URL.parse(rawUrl);
+  if (!url || !["http:", "https:", "mailto:"].includes(url.protocol)) {
+    logger.warn("Blocked external URL with unsupported protocol");
     return;
   }
   void shell.openExternal(rawUrl).catch((error) => logger.error(`Unable to open external URL: ${String(error)}`));
@@ -89,7 +63,7 @@ if (!amMainInstance) {
   logStream.write("Not the main instance - quitting");
   app.quit();
 } else {
-  logStream.write(`--- Launching MiMessage v${DESKTOP_VERSION} ---\n`);
+  logStream.write(`--- Launching MiMessage v${app.getVersion()} ---\n`);
   autoUpdater.logger = logger;
   autoUpdater.setFeedURL({
     provider: "github",
@@ -109,22 +83,26 @@ if (!amMainInstance) {
   });
 
   app.on("web-contents-created", (_event, contents) => {
+    let errorTries = 0;
     contents.on("render-process-gone", (_event, details) => {
       if (details.reason === "clean-exit") {
         return;
       }
       logger.error(`UI crashed: ${details.reason}`);
 
-      showErrorAlert("UI crashed", "The UI stopped unexpectedly.", logStream);
+      showErrorAlert("UI crashed", "The UI stopped unexpectedly.");
 
       setImmediate(() => {
+        if (contents.isDestroyed()) {
+          return;
+        }
         if (errorTries < MAX_ERROR_TRIES) {
           logStream.write("Retrying UI");
           errorTries += 1;
           contents.reload();
         } else {
           logStream.write("Too many errors - quitting");
-          showErrorAlert("Too many errors", "Too many errors - quitting", logStream);
+          showErrorAlert("Too many errors", "Too many errors - quitting");
           app.quit();
         }
       });
@@ -134,7 +112,7 @@ if (!amMainInstance) {
       return { action: "deny" };
     });
     const guardNavigation = (details: Electron.Event & { url: string }) => {
-      if (isApplicationUrl(details.url)) {
+      if (isApplicationUrl(details.url, isDev)) {
         return;
       }
       details.preventDefault();
@@ -144,7 +122,7 @@ if (!amMainInstance) {
     contents.on("will-redirect", guardNavigation);
   });
 
-  const customSchemes: CustomScheme[] = [
+  protocol.registerSchemesAsPrivileged([
     {
       scheme: "mimessage-app",
       privileges: {
@@ -164,67 +142,57 @@ if (!amMainInstance) {
         supportFetchAPI: true,
       },
     },
-  ];
-  protocol.registerSchemesAsPrivileged(customSchemes);
-  const appReady = getDeferred();
-  void app
-    .whenReady()
-    .then(async () => {
-      if (isDev && !process.argv.includes("--noDevExtensions")) {
-        await installExtensions();
-      }
-      if (isDev && process.platform === "darwin") {
-        app.dock?.setIcon(mainAppIconDevPng);
-        app.setName("MiMessage Dev");
-      }
-      await setupRouteHandlers();
-      await dbWorker.startWorker();
-      syncNativeThemeWithSystem();
-      if (process.platform === "darwin") {
-        systemPreferences.subscribeNotification("AppleInterfaceThemeChangedNotification", syncNativeThemeWithSystem);
-      }
-      dbWorker.setupHandlers();
-      appReady.resolve();
-    })
-    .catch((error) => {
-      logger.error(`Application startup failed: ${String(error)}`);
-      appReady.reject(error instanceof Error ? error : new Error(String(error)));
-    });
+  ]);
+  const appReady = app.whenReady().then(async () => {
+    if (isDev && !process.argv.includes("--noDevExtensions")) {
+      await installExtensions();
+    }
+    if (isDev && process.platform === "darwin") {
+      app.dock?.setIcon(mainAppIcon);
+      app.setName("MiMessage Dev");
+    }
+    await setupRouteHandlers();
+    await dbWorker.startWorker();
+    syncNativeThemeWithSystem();
+    if (process.platform === "darwin") {
+      systemPreferences.subscribeNotification("AppleInterfaceThemeChangedNotification", syncNativeThemeWithSystem);
+    }
+    dbWorker.setupHandlers();
+  });
 
-  void appReady.promise
+  const showMainWindow = () => {
+    void appReady.then(showApp).catch((error) => {
+      logger.error(error);
+      showErrorAlert("Window creation error", "Unable to open the main window.");
+    });
+  };
+  void appReady
     .then(async () => {
       try {
         Menu.setApplicationMenu(getMenu());
-      } catch {
-        showErrorAlert("Error", "Error setting menu", logStream);
-      }
-      try {
-        await showApp();
       } catch (error) {
         logger.error(error);
-        showErrorAlert("Window creation error", "Unable to create main window", logStream);
+        showErrorAlert("Error", "Unable to set the application menu.");
       }
-      try {
-        const update = await autoUpdater.checkForUpdates();
-        await update?.downloadPromise;
-      } catch (error) {
-        logger.warn(`Unable to check for or download an automatic update: ${String(error)}`);
+      showMainWindow();
+      if (app.isPackaged) {
+        try {
+          const update = await autoUpdater.checkForUpdates();
+          await update?.downloadPromise;
+        } catch (error) {
+          logger.warn(`Unable to check for or download an automatic update: ${String(error)}`);
+        }
       }
     })
-    .catch((error) => logger.error(`Post-startup task failed: ${String(error)}`));
+    .catch((error) => {
+      logger.error(error);
+      showErrorAlert("Mimessage couldn’t start", "Unable to prepare the application. Check the log for details.");
+      app.quit();
+    });
 
-  // We use a single process instance to manage the server, but we
-  // do allow multiple windows.
-  app.on("second-instance", () => {
-    void appReady.promise.then(() => showApp()).catch((error) => logger.error(error));
-  });
-
-  app.on("activate", () => {
-    // Dock activation should restore a live window or recreate one after the
-    // last window was closed. Wait for startup because activation can arrive
-    // before the worker and custom protocols are ready.
-    void appReady.promise.then(() => showApp()).catch((error) => logger.error(error));
-  });
+  // Dock activation can arrive before IPC and the custom protocols are ready.
+  app.on("second-instance", showMainWindow);
+  app.on("activate", showMainWindow);
 
   app.on("window-all-closed", () => {
     // Native macOS apps remain available in the Dock after their last window
@@ -243,19 +211,11 @@ if (!amMainInstance) {
     event.preventDefault();
     shutdownPromise ??= (async () => {
       logStream.write("Quitting");
-      let timeout: NodeJS.Timeout | undefined;
       try {
-        await Promise.race([
-          dbWorker.stopWorker(),
-          new Promise<void>((resolve) => {
-            timeout = setTimeout(resolve, 5_000);
-            timeout.unref();
-          }),
-        ]);
+        await Promise.race([dbWorker.stopWorker(), delay(5_000, undefined, { ref: false })]);
+      } catch (error) {
+        logger.error(error);
       } finally {
-        if (timeout) {
-          clearTimeout(timeout);
-        }
         await new Promise<void>((resolve) => logStream.end(resolve));
         shutdownComplete = true;
         app.quit();

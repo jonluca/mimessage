@@ -1,6 +1,6 @@
 import { Head, Html, Main, NextScript } from "next/document";
 
-const production = process.env.APP_ENV === "production";
+const production = process.env.NODE_ENV === "production";
 const contentSecurityPolicy = [
   "default-src 'self'",
   production ? "script-src 'self'" : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",

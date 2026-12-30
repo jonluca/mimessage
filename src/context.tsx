@@ -1,8 +1,6 @@
 import { create } from "zustand";
-import type { Chat, ChatList } from "./interfaces";
-import { useChatById } from "./hooks/dataHooks";
 import type { Message } from "./interfaces";
-import type { Contact } from "electron-mac-contacts";
+import type { PreferencePatch, Preferences } from "./utils/preferences";
 
 export interface AiMessage {
   content: string;
@@ -13,151 +11,122 @@ export interface AiMessage {
   role: "assistant" | "user";
 }
 
-type ExtendedConversations = Record<number, AiMessage[]>;
 export const WRAPPED_ALL_TIME_YEAR = 0;
-type MaybeDate = Date | undefined | null;
 
-export interface AppContext {
-  // general state
+interface AppContext extends Preferences {
   chatId: number | null;
-  setChatId: (updated: number | null) => void;
+  setChatId: (chatId: number | null) => void;
   isComposingNewMessage: boolean;
-  setIsComposingNewMessage: (updated: boolean) => void;
   highlightedMessage: Message | null;
-  setHighlightedMessage: (updated: Message | null) => void;
-  settingsOpen: boolean;
-  setSettingsOpen: (updated: boolean) => void;
-  // open ai
-  relation: string;
-  setRelation: (updated: string) => void;
-  aiPersonaInstructions: string;
-  setAiPersonaInstructions: (updated: string) => void;
-  openAiKey: string | null;
+  setHighlightedMessage: (message: Message | null) => void;
+  notice: string | null;
   openAiKeyRevision: number;
-  setOpenAiKey: (key: string | null) => void;
-  extendedConversations: ExtendedConversations;
+  extendedConversations: Record<number, AiMessage[]>;
   updateConversation: (chatId: number, updater: (current: AiMessage[]) => AiMessage[]) => void;
-  // wrapped
   isInWrapped: boolean;
-  setIsInWrapped: (entry: boolean) => void;
+  setIsInWrapped: (isInWrapped: boolean) => void;
   wrappedYear: number;
   setWrappedYear: (year: number) => void;
-  // global search
-  globalSearch: string | null;
-  setGlobalSearch: (updated: string | null) => void;
-  messageIdToBringToFocus: number | null;
-  setMessageIdToBringToFocus: (updated: number | null) => void;
-  selectedSearchMessageId: number | null;
-  setSelectedSearchMessageId: (updated: number | null) => void;
-  startDate: MaybeDate;
-  setStartDate: (updated: MaybeDate) => void;
-  endDate: MaybeDate;
-  setEndDate: (updated: MaybeDate) => void;
-  contactFilter: Contact[];
-  setContactFilter: (updated: Contact[]) => void;
-  chatFilter: ChatList;
-  setChatFilter: (updated: ChatList) => void;
-  useSemanticSearch: boolean;
-  setUseSemanticSearch: (updated: boolean) => void;
-  // message filter
-  filter: string | null;
-  setFilter: (updated: string | null) => void;
-  regexSearch: boolean;
-  setRegexSearch: (updated: boolean) => void;
-  // chat search
   search: string | null;
-  setSearch: (updated: string | null) => void;
+  globalSearch: string | null;
+  selectedSearchMessageId: number | null;
+  messageIdToBringToFocus: number | null;
+  setMessageIdToBringToFocus: (id: number | null) => void;
+  filter: string | null;
+  setFilter: (filter: string | null) => void;
+  regexSearch: boolean;
 }
-export const openAiLocalStorageKey = "openai-key";
-export const semanticSearchStorageKey = "semanticSearch";
-export const relationStorageKey = "ai-relation";
-export const aiPersonaStorageKey = "ai-persona-instructions";
-let aiPersonaPersistenceTimer: ReturnType<typeof setTimeout> | undefined;
-const useMimessage = create<AppContext>((set) => ({
-  settingsOpen: false,
-  setSettingsOpen: (settingsOpen: boolean) => set({ settingsOpen }),
-  search: null,
-  contactFilter: [],
-  chatFilter: [],
-  setContactFilter: (contactFilter: Contact[]) => set({ contactFilter }),
-  setChatFilter: (chatFilter: ChatList) => set({ chatFilter }),
-  filter: null,
-  messageIdToBringToFocus: null,
-  selectedSearchMessageId: null,
-  useSemanticSearch: false,
-  setUseSemanticSearch: (useSemanticSearch: boolean) => {
-    void global.store
-      .set(semanticSearchStorageKey, useSemanticSearch)
-      .catch((error) => console.error("Unable to persist the semantic-search setting", error));
-    return set({ useSemanticSearch });
-  },
-  globalSearch: null,
-  regexSearch: false,
-  isInWrapped: false,
-  setIsInWrapped: (isInWrapped: boolean) => set({ isInWrapped }),
-  setRegexSearch: (regexSearch: boolean) => set({ regexSearch }),
-  setSearch: (search: string | null) => set({ search }),
-  setFilter: (filter: string | null) => set({ filter }),
-  setGlobalSearch: (globalSearch: string | null) => set({ globalSearch }),
-  aiPersonaInstructions: "",
-  setAiPersonaInstructions: (aiPersonaInstructions: string) => {
-    clearTimeout(aiPersonaPersistenceTimer);
-    aiPersonaPersistenceTimer = setTimeout(() => {
-      void global.store
-        .set(aiPersonaStorageKey, aiPersonaInstructions)
-        .catch((error) => console.error("Unable to persist AI message instructions", error));
-    }, 250);
-    return set({ aiPersonaInstructions });
-  },
-  setRelation: (relation: string) => {
-    void global.store
-      .set(relationStorageKey, relation)
-      .catch((error) => console.error("Unable to persist the AI relationship", error));
-    return set({ relation });
-  },
-  startDate: null,
-  relation: "Friend",
-  setStartDate: (startDate: MaybeDate) => set({ startDate }),
-  endDate: null,
-  openAiKey: null,
-  openAiKeyRevision: 0,
-  setEndDate: (endDate: MaybeDate) => set({ endDate }),
-  setOpenAiKey: (openAiKey: string | null) => {
-    const persistence = openAiKey
-      ? global.store.set(openAiLocalStorageKey, openAiKey)
-      : Promise.all([global.store.delete(openAiLocalStorageKey), global.store.set(semanticSearchStorageKey, false)]);
-    void persistence.catch((error) => console.error("Unable to persist the OpenAI key", error));
-    return set((state) => ({
-      openAiKey,
-      openAiKeyRevision: state.openAiKeyRevision + 1,
-      ...(openAiKey ? {} : { useSemanticSearch: false }),
-    }));
-  },
-  chatId: null,
-  setChatId: (chatId: number | null) => set({ chatId }),
-  isComposingNewMessage: false,
-  setIsComposingNewMessage: (isComposingNewMessage: boolean) => set({ isComposingNewMessage }),
-  setMessageIdToBringToFocus: (messageIdToBringToFocus: number | null) => set({ messageIdToBringToFocus }),
-  setSelectedSearchMessageId: (selectedSearchMessageId: number | null) => set({ selectedSearchMessageId }),
-  highlightedMessage: null,
-  setHighlightedMessage: (highlightedMessage: Message | null) => set({ highlightedMessage }),
-  updateConversation: (chatId: number, updater: (current: AiMessage[]) => AiMessage[]) =>
-    set((state) => ({
-      extendedConversations: {
-        ...state.extendedConversations,
-        [chatId]: updater(state.extendedConversations[chatId] || []),
-      },
-    })),
-  extendedConversations: {},
-  // wrapped
-  wrappedYear: WRAPPED_ALL_TIME_YEAR,
-  setWrappedYear: (wrappedYear: number) => set({ wrappedYear }),
-}));
 
-export const useSelectedChat = (): Chat | null | undefined => {
-  const chatId = useMimessage((state) => state.chatId);
-  const chat = useChatById(chatId);
-  return chat;
+const clearedThread = {
+  filter: null,
+  highlightedMessage: null,
+  regexSearch: false,
+  isComposingNewMessage: false,
 };
 
-export { useMimessage };
+const clearedSelection = {
+  ...clearedThread,
+  chatId: null,
+  globalSearch: null,
+  messageIdToBringToFocus: null,
+  search: null,
+  selectedSearchMessageId: null,
+};
+
+export const useMimessage = create<AppContext>((set) => ({
+  ...clearedSelection,
+  notice: null,
+  useSemanticSearch: false,
+  aiPersonaInstructions: "",
+  relation: "Friend",
+  openAiKey: null,
+  openAiKeyRevision: 0,
+  isInWrapped: false,
+  wrappedYear: WRAPPED_ALL_TIME_YEAR,
+  setHighlightedMessage: (highlightedMessage) => set({ highlightedMessage }),
+  setChatId: (chatId) => set({ ...clearedSelection, chatId }),
+  setIsInWrapped: (isInWrapped) => set(isInWrapped ? { ...clearedSelection, isInWrapped } : { isInWrapped }),
+  setWrappedYear: (wrappedYear) => set({ wrappedYear }),
+  setFilter: (filter) => set({ filter }),
+  setMessageIdToBringToFocus: (messageIdToBringToFocus) => set({ messageIdToBringToFocus }),
+  extendedConversations: {},
+  updateConversation: (chatId, updater) =>
+    set(({ extendedConversations }) => ({
+      extendedConversations: {
+        ...extendedConversations,
+        [chatId]: updater(extendedConversations[chatId] || []),
+      },
+    })),
+}));
+
+export const composeNewMessage = () =>
+  useMimessage.setState({
+    ...clearedSelection,
+    isInWrapped: false,
+    isComposingNewMessage: true,
+  });
+
+export const selectSearchResult = (chatId: number, messageId: number | null = null) =>
+  useMimessage.setState({
+    ...clearedThread,
+    chatId,
+    selectedSearchMessageId: messageId,
+    messageIdToBringToFocus: messageId,
+  });
+
+// Applying a saved or broadcast preference must never write it back to disk.
+export const applyPreferences = (patch: PreferencePatch) =>
+  useMimessage.setState((state) => {
+    const keyChanged = patch.openAiKey !== undefined && patch.openAiKey !== state.openAiKey;
+    const semantic = (patch.useSemanticSearch ?? state.useSemanticSearch) && patch.openAiKey !== null;
+    return {
+      ...patch,
+      useSemanticSearch: semantic,
+      openAiKeyRevision: state.openAiKeyRevision + Number(keyChanged),
+      // A paid query always requires an explicit submit with the current key.
+      ...(semantic && (keyChanged || !state.useSemanticSearch) ? { globalSearch: null } : {}),
+    };
+  });
+
+export const updatePreferences = (patch: PreferencePatch) => {
+  const before = useMimessage.getState();
+  const keys = Object.keys(patch) as (keyof Preferences)[];
+  if (keys.every((key) => patch[key] === before[key])) {
+    return;
+  }
+  applyPreferences(patch);
+  void global.ipcRenderer.invoke("updatePreferences", patch).catch(() => {
+    // Roll back only fields that still hold this failed edit. A later change
+    // or a broadcast from the other window must take precedence.
+    const current = useMimessage.getState();
+    const unchanged = keys.filter((key) => current[key] === patch[key]);
+    if (unchanged.length) {
+      const restore: PreferencePatch = Object.fromEntries(unchanged.map((key) => [key, before[key]]));
+      if (patch.openAiKey === null && current.openAiKey === null) {
+        restore.useSemanticSearch = before.useSemanticSearch;
+      }
+      applyPreferences(restore);
+    }
+    useMimessage.setState({ notice: "Couldn’t save your preferences. Check access to secure storage and try again." });
+  });
+};

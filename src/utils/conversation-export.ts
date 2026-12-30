@@ -4,11 +4,11 @@ interface ConversationIds {
 }
 
 export const getConversationExportIds = (chat: ConversationIds) => {
-  const ids = [chat.chat_id, ...(chat.sameParticipantChatIds || [])];
-  if (ids.some((id) => !Number.isSafeInteger(id) || (id as number) <= 0)) {
+  const ids = [chat.chat_id, ...(chat.sameParticipantChatIds ?? [])];
+  if (!ids.every((id): id is number => id !== null && Number.isSafeInteger(id) && id > 0)) {
     throw new Error("Invalid conversation export IDs");
   }
-  return [...new Set(ids as number[])];
+  return [...new Set(ids)];
 };
 
 export const getConversationForExport = <T extends ConversationIds & { handles: Array<{ ROWID: number | null }> }>(

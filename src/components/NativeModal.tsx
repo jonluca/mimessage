@@ -1,5 +1,4 @@
-import type { ReactElement } from "react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactElement, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 
 interface NativeModalProps {
@@ -7,108 +6,65 @@ interface NativeModalProps {
   children: ReactElement;
   className?: string;
   onClose?: () => void;
-  open: boolean;
 }
 
-const focusableSelector = [
-  'button:not([disabled]):not([tabindex="-1"])',
-  "[href]",
-  "input:not([disabled])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  '[tabindex]:not([tabindex="-1"])',
-].join(",");
+const focusable =
+  ':is(button, [href], input, select, textarea, [tabindex]):not(:disabled, [tabindex="-1"], [aria-hidden="true"])';
 
-export const NativeModal = ({ allowBackdropClose = false, children, className, onClose, open }: NativeModalProps) => {
+function focusModal(root: HTMLDivElement | null) {
+  if (!root || root.contains(document.activeElement)) {
+    return;
+  }
+  (root.querySelector<HTMLElement>("[autofocus]") ?? root.querySelector<HTMLElement>(focusable) ?? root).focus();
+}
+
+export const NativeModal = ({ allowBackdropClose = false, children, className, onClose }: NativeModalProps) => {
   const [mounted, setMounted] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const closeFromEffect = useEffectEvent(() => {
-    if (!onClose) {
-      return false;
-    }
-    onClose();
-    return true;
-  });
-
-  useEffect(() => setMounted(true), []);
 
   useEffect(() => {
-    if (!mounted || !open) {
-      return;
-    }
-
-    const root = rootRef.current;
-    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const previousOverflow = document.body.style.overflow;
+    // Capture focus before mounting the portal. React may autofocus a child during commit.
+    const previous = document.activeElement;
+    const overflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-
-    const frame = window.requestAnimationFrame(() => {
-      const autofocusTarget = root?.querySelector<HTMLElement>("[autofocus]");
-      const firstControl = root?.querySelector<HTMLElement>(focusableSelector);
-      (autofocusTarget ?? firstControl ?? root)?.focus();
-    });
-
+    setMounted(true);
     return () => {
-      window.cancelAnimationFrame(frame);
-      document.body.style.overflow = previousOverflow;
-      previouslyFocused?.focus();
+      document.body.style.overflow = overflow;
+      if (previous instanceof HTMLElement) {
+        previous.focus();
+      }
     };
-  }, [mounted, open]);
+  }, []);
 
-  useEffect(() => {
-    if (!mounted || !open) {
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing) {
       return;
     }
-
-    const root = rootRef.current;
-    if (!root) {
-      return;
-    }
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && closeFromEffect()) {
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
-
-      if (event.key !== "Tab") {
-        return;
-      }
-
-      const controls = Array.from(root.querySelectorAll<HTMLElement>(focusableSelector)).filter(
-        (element) => !element.hidden && element.getAttribute("aria-hidden") !== "true",
+    if (event.key === "Escape" && onClose) {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    } else if (event.key === "Tab") {
+      const root = event.currentTarget;
+      const controls = Array.from(root.querySelectorAll<HTMLElement>(focusable)).filter((node) =>
+        node.checkVisibility(),
       );
-      if (controls.length === 0) {
+      const first = controls[0] ?? root;
+      const last = controls.at(-1) ?? root;
+      if (document.activeElement === root || document.activeElement === (event.shiftKey ? first : last)) {
         event.preventDefault();
-        root.focus();
-        return;
+        (event.shiftKey ? last : first).focus();
       }
+    }
+  };
 
-      const first = controls[0];
-      const last = controls[controls.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    root.addEventListener("keydown", handleKeyDown);
-    return () => root.removeEventListener("keydown", handleKeyDown);
-  }, [mounted, open]);
-
-  if (!mounted || !open) {
+  if (!mounted) {
     return null;
   }
-
   return createPortal(
     <div
-      ref={rootRef}
+      ref={focusModal}
+      onKeyDown={onKeyDown}
       className={["messages-modal-root", className].filter(Boolean).join(" ")}
-      data-modal-open="true"
       role="presentation"
       tabIndex={-1}
     >

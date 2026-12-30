@@ -1,15 +1,13 @@
 import React from "react";
 import { SystemSymbol } from "../SystemSymbol";
 
-export type ConversationListFilter = "all" | "deleted" | "spam" | "unknown" | "unread";
+import type { ConversationListFilter } from "../../interfaces";
 
 interface ConversationFilterButtonProps {
   hasUnread?: boolean;
   value: ConversationListFilter;
   onChange: (value: ConversationListFilter) => void;
 }
-
-const FilterIcon = () => <SystemSymbol name="filter" />;
 
 export const ConversationFilterButton = ({ hasUnread = false, value, onChange }: ConversationFilterButtonProps) => {
   const [menuOpen, setMenuOpen] = React.useState(false);
@@ -50,7 +48,7 @@ export const ConversationFilterButton = ({ hasUnread = false, value, onChange }:
         }
       }}
     >
-      <FilterIcon />
+      <SystemSymbol name="filter" />
       {hasUnread ? <span className="messages-filter-unread-badge" aria-hidden="true" /> : null}
     </button>
   );

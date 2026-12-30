@@ -3,7 +3,7 @@ import { BPlistReader } from "./typed-streamreader/bplist";
 import { TypedStreamReader } from "./typed-streamreader/stream";
 import { parseBuffer as parseBinaryPlist } from "bplist-universal";
 
-export interface RichLinkMetadata {
+interface RichLinkMetadata {
   iconAttachmentIndex: number | null;
   imageAttachmentIndex: number | null;
   originalUrl: string | null;
@@ -36,7 +36,7 @@ const resolveArchiveValue = (value: unknown, objects: unknown[]) => {
 
 const resolveArchiveString = (value: unknown, objects: unknown[]) => {
   const resolved = resolveArchiveValue(value, objects);
-  return typeof resolved === "string" && resolved.trim() ? resolved.trim() : null;
+  return typeof resolved === "string" ? resolved.trim() || null : null;
 };
 
 const resolveArchiveUrl = (value: unknown, objects: unknown[]) => {
@@ -103,40 +103,25 @@ export const parseRichLinkMetadata = (buffer: Buffer | Uint8Array | null | undef
   }
 };
 
-export const decodeMessageBuffer = async (buffer: Buffer | Uint8Array | undefined) => {
-  try {
-    if (buffer instanceof Uint8Array) {
-      buffer = Buffer.from(buffer);
-    }
-    if (buffer instanceof Buffer && buffer.length) {
-      if (buffer.subarray(0, 6).toString() === "bplist") {
-        const reader = new BPlistReader(buffer);
-        const parsed = reader.read();
-        return parsed;
-      }
-
-      const read = new TypedStreamReader(buffer);
-      const unarchiver = new Unarchiver(read);
-      return unarchiver.decodeAll();
-    }
-  } catch {
-    // ignore
+export const decodeMessageBuffer = (buffer: Buffer | Uint8Array | undefined) => {
+  if (!buffer?.length) {
+    return buffer;
   }
-  return buffer;
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  try {
+    return bytes.toString("ascii", 0, 6) === "bplist"
+      ? new BPlistReader(bytes).read()
+      : new Unarchiver(new TypedStreamReader(bytes)).decodeAll();
+  } catch {
+    // Preserve unrecognized data in the export.
+    return bytes;
+  }
 };
 
-export const getTextFromBuffer = async (buffer: Buffer | Uint8Array | undefined) => {
-  try {
-    const parsed = await decodeMessageBuffer(buffer);
-    if (parsed) {
-      const string = parsed[0]?.value?.string;
-      if (string) {
-        return (string || "").trim().replace(/[\u{FFFC}-\u{FFFD}]/gu, "");
-      }
-    }
-  } catch {
-    //skip
-  }
+export const stripMessagePlaceholders = (text: string) => text.replace(/[\uFFFC\uFFFD]/g, "");
 
-  return null;
+export const getTextFromBuffer = (buffer: Buffer | Uint8Array): string | null => {
+  const parsed = decodeMessageBuffer(buffer);
+  const text = Array.isArray(parsed) && parsed[0]?.value?.string;
+  return typeof text === "string" ? stripMessagePlaceholders(text).trim() || null : null;
 };

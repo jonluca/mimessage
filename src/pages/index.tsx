@@ -1,19 +1,22 @@
-import React from "react";
+import { useEffect } from "react";
 import { Home } from "../components/Home";
 import { useMimessage } from "../context";
 
-const Index = () => {
+export default function Index() {
   const setChatId = useMimessage((state) => state.setChatId);
-  React.useEffect(() => {
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector('[aria-modal="true"]')) {
+      if (
+        e.key === "Escape" &&
+        !e.isComposing &&
+        !e.defaultPrevented &&
+        !document.querySelector('[aria-modal="true"]')
+      ) {
         setChatId(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [setChatId]);
 
   return (
@@ -21,6 +24,4 @@ const Index = () => {
       <Home />
     </main>
   );
-};
-
-export default Index;
+}

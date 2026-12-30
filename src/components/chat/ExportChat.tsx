@@ -1,5 +1,5 @@
 import { useMimessage } from "../../context";
-import React, { useState } from "react";
+import { useState } from "react";
 import { useChatMap } from "../../hooks/dataHooks";
 import { NativeModal } from "../NativeModal";
 import { getConversationForExport } from "../../utils/conversation-export";
@@ -42,7 +42,7 @@ export const ExportChat = ({ onClose }: { onClose: () => void }) => {
   }
 
   return (
-    <NativeModal className="export-backdrop" open onClose={isExporting ? undefined : onClose}>
+    <NativeModal className="export-backdrop" onClose={isExporting ? undefined : onClose}>
       <dialog
         open
         className="messages-modal messages-sheet export-modal"
@@ -50,11 +50,11 @@ export const ExportChat = ({ onClose }: { onClose: () => void }) => {
         aria-labelledby="export-title"
         aria-describedby="export-description"
       >
-        <header className="messages-modal-header export-header">
-          <h2 id="export-title" className="messages-modal-title export-title">
+        <header className="messages-modal-header">
+          <h2 id="export-title" className="messages-modal-title">
             Export Conversation
           </h2>
-          <p id="export-description" className="messages-modal-subtitle export-subtitle">
+          <p id="export-description" className="messages-modal-subtitle">
             Save a copy of this conversation on your Mac.
           </p>
         </header>
@@ -92,7 +92,7 @@ export const ExportChat = ({ onClose }: { onClose: () => void }) => {
             </span>
           </label>
           {format === "json" && (
-            <label className="export-option export-option--indented">
+            <label className="export-option export-form-row">
               <input
                 className="export-checkbox"
                 type="checkbox"
@@ -113,18 +113,13 @@ export const ExportChat = ({ onClose }: { onClose: () => void }) => {
           )}
         </fieldset>
 
-        <footer className="messages-modal-actions export-actions">
-          <button
-            type="button"
-            className="messages-modal-button export-cancel-button"
-            disabled={isExporting}
-            onClick={onClose}
-          >
+        <footer className="messages-modal-actions">
+          <button type="button" className="messages-modal-button" disabled={isExporting} onClick={onClose}>
             Cancel
           </button>
           <button
             type="button"
-            className="messages-modal-button messages-modal-button--primary export-primary-button"
+            className="messages-modal-button messages-modal-button--primary"
             disabled={isExporting}
             onClick={() => void onExport()}
           >

@@ -14,55 +14,57 @@ export const copyExportAttachment = async (source: string, destination: string) 
   await copyFile(source, destination, constants.COPYFILE_EXCL);
 };
 
+const inspectDestination = (destination: string) =>
+  lstat(destination).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") {
+      throw error;
+    }
+    return null;
+  });
+
 /** Build the complete export before replacing either existing output. */
 export const writeStagedExport = async (
   filePath: string,
   includeAttachments: boolean,
   write: (paths: StagedExportPaths) => Promise<void>,
 ) => {
+  const existingFile = await inspectDestination(filePath);
+  if (existingFile?.isDirectory()) {
+    throw new Error("The transcript destination must be a file");
+  }
   const directory = path.dirname(filePath);
   const stageRoot = await mkdtemp(path.join(directory, ".mimessage-export-"));
-  const stagedFile = path.join(stageRoot, "transcript");
-  const stagedAttachments = includeAttachments ? path.join(stageRoot, "attachments") : undefined;
-  const attachmentsDestination = path.join(directory, `${path.parse(filePath).name}-attachments`);
-  const outputs = [
-    { staged: stagedFile, destination: filePath, backup: path.join(stageRoot, "previous-transcript") },
-    ...(stagedAttachments
-      ? [
-          {
-            staged: stagedAttachments,
-            destination: attachmentsDestination,
-            backup: path.join(stageRoot, "previous-attachments"),
-          },
-        ]
-      : []),
-  ].map((output) => ({ ...output, backedUp: false, installed: false }));
+  const output = (destination: string, name: string) => ({
+    destination,
+    staged: path.join(stageRoot, name),
+    backup: path.join(stageRoot, `previous-${name}`),
+    backedUp: false,
+    installed: false,
+  });
+  const transcript = output(filePath, "transcript");
+  const attachments = output(path.join(directory, `${path.parse(filePath).name}-attachments`), "attachments");
+  const outputs = includeAttachments ? [transcript, attachments] : [transcript];
   let preserveBackup = false;
 
   try {
-    if (stagedAttachments) {
-      const existing = await lstat(attachmentsDestination).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") {
-          throw error;
-        }
-        return null;
-      });
+    if (includeAttachments) {
+      const existing = await inspectDestination(attachments.destination);
       if (existing) {
         if (!existing.isDirectory()) {
           throw new Error("The export attachments destination must be a directory");
         }
         // Keep earlier attachments even when Messages no longer has the source
         // file, together with anything the user added to the export directory.
-        await cp(attachmentsDestination, stagedAttachments, {
+        await cp(attachments.destination, attachments.staged, {
           recursive: true,
           dereference: false,
           verbatimSymlinks: true,
         });
       } else {
-        await mkdir(stagedAttachments);
+        await mkdir(attachments.staged);
       }
     }
-    await write({ filePath: stagedFile, attachmentsPath: stagedAttachments });
+    await write({ filePath: transcript.staged, attachmentsPath: includeAttachments ? attachments.staged : undefined });
 
     try {
       for (const output of outputs) {

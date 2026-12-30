@@ -1,8 +1,8 @@
 import React, { useRef, useState } from "react";
-import { useMimessage } from "../../context";
+import { type AiMessage, useMimessage } from "../../context";
 import type { ChatListAggregate, MessageHistoryOrigin } from "../../hooks/dataHooks";
 import { useChatById, useHandleMap, useMessagesForChatId } from "../../hooks/dataHooks";
-import type { Message, MessagePageBoundaryContext } from "../../interfaces";
+import type { Message, MessagePageBoundaryContext, ConversationDetailsAction } from "../../interfaces";
 import { getLocalMessageIndex, getTranscriptItemKey, MESSAGE_VIRTUAL_INDEX_BASE } from "../../utils/message-pagination";
 import { AiMessageBubble, hasMessageDateDivider, MessageBubble } from "../message/MessageBubble";
 import { SendMessageBox } from "./SendMessageBox";
@@ -11,7 +11,7 @@ import type { FlatIndexLocationWithAlign, VirtuosoHandle } from "react-virtuoso"
 import { Virtuoso } from "react-virtuoso";
 import { useShallow } from "zustand/react/shallow";
 import { ErrorBoundary } from "../ErrorBoundary";
-import { ConversationDetails, type ConversationDetailsAction } from "./ConversationDetails";
+import { ConversationDetails } from "./ConversationDetails";
 import { ExportChat } from "./ExportChat";
 
 const isStoredMessage = (message: ChatListAggregate[number] | undefined): message is Message =>
@@ -39,13 +39,12 @@ interface TranscriptScrollAnchor {
   historyKey: string;
   interactionVersion: number;
   messageId: number;
+  virtualIndex: number;
   offset: number;
 }
 
 const findRenderedMessage = (scroller: HTMLElement, messageId: number) =>
-  Array.from(scroller.querySelectorAll<HTMLElement>(".message-transcript-item[data-message-id]")).find(
-    (item) => item.dataset.messageId === String(messageId),
-  );
+  scroller.querySelector<HTMLElement>(`.message-transcript-item[data-message-id="${messageId}"]`);
 
 export const SelectedChat = () => {
   const { chatId, filter, messageIdToBringToFocus, regexSearch, setFilter, setMessageIdToBringToFocus } = useMimessage(
@@ -58,27 +57,18 @@ export const SelectedChat = () => {
       setMessageIdToBringToFocus: state.setMessageIdToBringToFocus,
     })),
   );
-  const [historyOriginState, setHistoryOriginState] = useState(() => ({
-    chatId,
-    origin: messageIdToBringToFocus as MessageHistoryOrigin,
-  }));
-  const historyOrigin = historyOriginState.chatId === chatId ? historyOriginState.origin : messageIdToBringToFocus;
-  const setHistoryOrigin = React.useCallback(
-    (origin: MessageHistoryOrigin) => {
-      setHistoryOriginState({ chatId, origin });
-    },
-    [chatId],
-  );
+  // Home keys this component by chat ID, so a new conversation starts fresh.
+  const [historyOrigin, setHistoryOrigin] = useState<MessageHistoryOrigin>(messageIdToBringToFocus);
   const [showTimes, setShowTimes] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(Boolean(filter));
   const virtuoso = useRef<VirtuosoHandle>(null);
   const historyScroller = useRef<HTMLElement | null>(null);
-  const activePageLoad = useRef<{ direction: "newer" | "older"; historyKey: string } | null>(null);
+  const activePageLoad = useRef<{ historyKey: string } | null>(null);
   const isAtBottom = useRef(true);
   const followingAiOutput = useRef(false);
-  const previousAiState = useRef({ chatId, count: 0, signature: "" });
+  const previousAiState = useRef<{ count: number; last?: AiMessage }>({ count: 0 });
   const transcriptInteractionVersion = useRef(0);
   const effectiveHistoryOrigin = messageIdToBringToFocus ?? historyOrigin;
   const historyOriginKey =
@@ -87,11 +77,12 @@ export const SelectedChat = () => {
       : effectiveHistoryOrigin || "latest";
   const historyKey = `chat:${chatId ?? "none"}:${historyOriginKey}`;
   const searchKey = `chat:${chatId ?? "none"}:search:${regexSearch ? "regex" : "literal"}:${filter?.trim() || ""}`;
-  const historyPaginationState = useRef({ atTop: false, historyKey, ready: false });
+  const readyHistoryKey = useRef<string | null>(null);
   const currentHistoryKey = useRef(historyKey);
 
   React.useLayoutEffect(() => {
     currentHistoryKey.current = historyKey;
+    readyHistoryKey.current = null;
   }, [historyKey]);
 
   const chat = useChatById(chatId);
@@ -117,68 +108,63 @@ export const SelectedChat = () => {
     visibleAiMessages,
   } = useMessagesForChatId(chatId, effectiveHistoryOrigin);
 
+  // Virtuoso reports virtual indices for rendering and range events. Its
+  // scroll commands and initial location take offsets into the data array.
   const historyFirstItemIndex = MESSAGE_VIRTUAL_INDEX_BASE - prependedMessageCount;
+  const currentFirstIndex = useRef(historyFirstItemIndex);
+  React.useLayoutEffect(() => {
+    currentFirstIndex.current = historyFirstItemIndex;
+  }, [historyFirstItemIndex]);
   const searchFirstItemIndex = MESSAGE_VIRTUAL_INDEX_BASE;
   const historyCount = historyData.length;
   const searchCount = searchData.length;
   const isMultiMemberChat = (chat?.handles?.length || 0) > 1;
-  const focusedMessageIndex = getFocusedMessageIndex(historyData, messageIdToBringToFocus);
+  const focusedMessageIndex = React.useMemo(
+    () =>
+      typeof effectiveHistoryOrigin === "number" ? getFocusedMessageIndex(historyData, effectiveHistoryOrigin) : -1,
+    [historyData, effectiveHistoryOrigin],
+  );
   const lastAiMessage = visibleAiMessages.at(-1);
-  const lastAiMessageSignature = lastAiMessage
-    ? `${lastAiMessage.requestId || ""}:${lastAiMessage.role}:${lastAiMessage.pending ? "pending" : "done"}:${lastAiMessage.content.length}`
-    : "";
 
   React.useEffect(() => {
     const previous = previousAiState.current;
-    if (previous.chatId !== chatId) {
-      previousAiState.current = { chatId, count: visibleAiMessages.length, signature: lastAiMessageSignature };
-      followingAiOutput.current = false;
-      isAtBottom.current = true;
-      return;
-    }
-
     if (visibleAiMessages.length > previous.count && isAtBottom.current) {
       followingAiOutput.current = true;
     }
-    const outputChanged = previous.signature !== lastAiMessageSignature;
-    previousAiState.current = { chatId, count: visibleAiMessages.length, signature: lastAiMessageSignature };
-    if (!outputChanged || !followingAiOutput.current || isSearching || !historyCount) {
+    previousAiState.current = { count: visibleAiMessages.length, last: lastAiMessage };
+    if (previous.last === lastAiMessage || !followingAiOutput.current || isSearching || !historyCount) {
       return;
     }
 
-    window.requestAnimationFrame(() => {
+    const frame = window.requestAnimationFrame(() => {
+      if (!followingAiOutput.current) {
+        return;
+      }
       virtuoso.current?.scrollToIndex({
         align: "end",
         behavior: "auto",
-        index: historyFirstItemIndex + historyCount - 1,
+        index: historyCount - 1,
       });
       if (!lastAiMessage?.pending) {
         followingAiOutput.current = false;
       }
     });
-  }, [
-    chatId,
-    historyCount,
-    historyFirstItemIndex,
-    isSearching,
-    lastAiMessage?.pending,
-    lastAiMessageSignature,
-    visibleAiMessages.length,
-  ]);
+    return () => window.cancelAnimationFrame(frame);
+  }, [historyCount, isSearching, lastAiMessage, visibleAiMessages.length]);
 
   React.useEffect(() => {
     if (
       typeof effectiveHistoryOrigin === "number" &&
       !isHistoryLoading &&
       !isFetchingHistory &&
-      getFocusedMessageIndex(historyData, effectiveHistoryOrigin) === -1
+      focusedMessageIndex === -1
     ) {
       setHistoryOrigin(null);
       setMessageIdToBringToFocus(null);
     }
   }, [
     effectiveHistoryOrigin,
-    historyData,
+    focusedMessageIndex,
     isFetchingHistory,
     isHistoryLoading,
     setHistoryOrigin,
@@ -191,7 +177,7 @@ export const SelectedChat = () => {
       return;
     }
 
-    const index = historyFirstItemIndex + focusedMessageIndex;
+    const index = focusedMessageIndex;
     virt.scrollToIndex({ index, align: "center" });
     const retry = window.setTimeout(() => {
       virt.scrollToIndex({ index, align: "center" });
@@ -205,13 +191,7 @@ export const SelectedChat = () => {
       window.clearTimeout(retry);
       window.clearTimeout(timeout);
     };
-  }, [
-    focusedMessageIndex,
-    historyFirstItemIndex,
-    messageIdToBringToFocus,
-    setHistoryOrigin,
-    setMessageIdToBringToFocus,
-  ]);
+  }, [focusedMessageIndex, messageIdToBringToFocus, setHistoryOrigin, setMessageIdToBringToFocus]);
 
   const renderTranscriptItem = React.useCallback(
     (
@@ -294,53 +274,37 @@ export const SelectedChat = () => {
     [renderTranscriptItem, searchData, searchFirstItemIndex],
   );
 
-  const historyInitialTargetIndex = React.useMemo(() => {
-    if (effectiveHistoryOrigin === "oldest") {
-      return 0;
-    }
-    const anchorIndex =
-      typeof effectiveHistoryOrigin === "number"
-        ? getFocusedMessageIndex(historyData, effectiveHistoryOrigin)
-        : focusedMessageIndex;
-    return anchorIndex >= 0 ? anchorIndex : Math.max(historyCount - 1, 0);
-  }, [effectiveHistoryOrigin, focusedMessageIndex, historyCount, historyData]);
+  const historyInitialTargetIndex =
+    effectiveHistoryOrigin === "oldest"
+      ? 0
+      : focusedMessageIndex >= 0
+        ? focusedMessageIndex
+        : Math.max(historyCount - 1, 0);
   const historyInitialTopMostItemIndex = React.useMemo<FlatIndexLocationWithAlign | number>(
     () =>
       effectiveHistoryOrigin === "oldest"
-        ? historyFirstItemIndex
+        ? 0
         : {
             align: typeof effectiveHistoryOrigin === "number" ? "center" : "end",
-            index: historyFirstItemIndex + historyInitialTargetIndex,
+            index: historyInitialTargetIndex,
           },
-    [effectiveHistoryOrigin, historyFirstItemIndex, historyInitialTargetIndex],
+    [effectiveHistoryOrigin, historyInitialTargetIndex],
   );
 
-  const jumpToBoundary = React.useCallback(
-    (position: "latest" | "oldest") => {
-      setSearchOpen(false);
-      setFilter(null);
-      const nextOrigin = position === "oldest" ? "oldest" : null;
-      setMessageIdToBringToFocus(null);
-      if (effectiveHistoryOrigin !== nextOrigin) {
-        setHistoryOrigin(nextOrigin);
-        return;
-      }
-      const localIndex = position === "oldest" ? 0 : Math.max(historyCount - 1, 0);
-      virtuoso.current?.scrollToIndex({
-        index: historyFirstItemIndex + localIndex,
-        align: position === "oldest" ? "start" : "end",
-        behavior: "auto",
-      });
-    },
-    [
-      effectiveHistoryOrigin,
-      historyCount,
-      historyFirstItemIndex,
-      setFilter,
-      setHistoryOrigin,
-      setMessageIdToBringToFocus,
-    ],
-  );
+  const jumpToBoundary = (position: "latest" | "oldest") => {
+    setSearchOpen(false);
+    setFilter(null);
+    const nextOrigin = position === "oldest" ? "oldest" : null;
+    setMessageIdToBringToFocus(null);
+    if (effectiveHistoryOrigin !== nextOrigin) {
+      setHistoryOrigin(nextOrigin);
+      return;
+    }
+    virtuoso.current?.scrollToIndex({
+      index: historyInitialTargetIndex,
+      align: position === "oldest" ? "start" : "end",
+    });
+  };
 
   const capturePrependAnchor = React.useCallback((): TranscriptScrollAnchor | null => {
     const scroller = historyScroller.current;
@@ -349,19 +313,17 @@ export const SelectedChat = () => {
       return null;
     }
     const item = findRenderedMessage(scroller, firstMessage.message_id);
-    if (!item) {
-      return null;
-    }
     return {
+      virtualIndex: historyFirstItemIndex,
       historyKey,
       interactionVersion: transcriptInteractionVersion.current,
       messageId: firstMessage.message_id,
-      offset: item.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+      offset: item ? item.getBoundingClientRect().top - scroller.getBoundingClientRect().top : 0,
     };
-  }, [historyData, historyKey]);
+  }, [historyData, historyFirstItemIndex, historyKey]);
 
   const restorePrependAnchor = React.useCallback(
-    async (anchor: TranscriptScrollAnchor, pageLoad: { direction: "older"; historyKey: string }): Promise<void> => {
+    async (anchor: TranscriptScrollAnchor, pageLoad: { historyKey: string }): Promise<void> => {
       await new Promise<void>((resolve) => {
         window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
       });
@@ -379,7 +341,16 @@ export const SelectedChat = () => {
         }
         const scroller = historyScroller.current;
         const item = scroller ? findRenderedMessage(scroller, anchor.messageId) : undefined;
-        if (!scroller || !item) {
+        if (!scroller) {
+          return;
+        }
+        if (!item) {
+          // A pending initial scroll may have moved the anchor out of the DOM.
+          // Its virtual index stays stable across prepends.
+          virtuoso.current?.scrollToIndex({
+            index: getLocalMessageIndex(anchor.virtualIndex, currentFirstIndex.current),
+            align: "start",
+          });
           continue;
         }
         const currentOffset = item.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
@@ -392,16 +363,27 @@ export const SelectedChat = () => {
     [],
   );
 
-  const loadPreviousPage = React.useCallback(async () => {
-    if (!hasPreviousPage || isFetchingHistory || activePageLoad.current?.historyKey === historyKey) {
+  const loadPage = async (direction: "older" | "newer") => {
+    const older = direction === "older";
+    // Virtuoso can emit the initial "at top" after it has already scrolled to
+    // the requested message. Only prepend at the actual top of the list.
+    if (older && (!historyScroller.current || historyScroller.current.scrollTop > 1)) {
       return;
     }
-    const pageLoad = { direction: "older" as const, historyKey };
-    const anchor = capturePrependAnchor();
+    if (
+      !(older ? hasPreviousPage : hasNextPage) ||
+      isFetchingHistory ||
+      activePageLoad.current?.historyKey === historyKey
+    ) {
+      return;
+    }
+    const pageLoad = { historyKey };
+    const anchor = older ? capturePrependAnchor() : null;
     activePageLoad.current = pageLoad;
     try {
-      await fetchPreviousPage({ cancelRefetch: false });
-      if (anchor) {
+      const fetchPage = older ? fetchPreviousPage : fetchNextPage;
+      const result = await fetchPage({ cancelRefetch: false });
+      if (anchor && !result.isError) {
         await restorePrependAnchor(anchor, pageLoad);
       }
     } finally {
@@ -409,22 +391,12 @@ export const SelectedChat = () => {
         activePageLoad.current = null;
       }
     }
-  }, [capturePrependAnchor, fetchPreviousPage, hasPreviousPage, historyKey, isFetchingHistory, restorePrependAnchor]);
+  };
 
-  const loadNextPage = React.useCallback(async () => {
-    if (!hasNextPage || isFetchingHistory || activePageLoad.current?.historyKey === historyKey) {
-      return;
-    }
-    const pageLoad = { direction: "newer" as const, historyKey };
-    activePageLoad.current = pageLoad;
-    try {
-      await fetchNextPage({ cancelRefetch: false });
-    } finally {
-      if (activePageLoad.current === pageLoad) {
-        activePageLoad.current = null;
-      }
-    }
-  }, [fetchNextPage, hasNextPage, historyKey, isFetchingHistory]);
+  const markInteraction = () => {
+    transcriptInteractionVersion.current++;
+    followingAiOutput.current = false;
+  };
 
   const historyEmptyMessage = historyError instanceof Error ? historyError.message : "No Messages";
   const searchEmptyMessage = searchError instanceof Error ? searchError.message : "No matching messages";
@@ -434,12 +406,10 @@ export const SelectedChat = () => {
     if (action === "timestamps") {
       setShowTimes((value) => !value);
     } else if (action === "search") {
-      setSearchOpen((value) => {
-        if (value) {
-          setFilter(null);
-        }
-        return !value;
-      });
+      if (searchOpen) {
+        setFilter(null);
+      }
+      setSearchOpen(!searchOpen);
     } else if (action === "first" || action === "latest") {
       jumpToBoundary(action === "first" ? "oldest" : "latest");
     } else if (action === "export") {
@@ -461,23 +431,15 @@ export const SelectedChat = () => {
           <div
             className="message-transcript"
             aria-busy={showLoading}
-            onKeyDownCapture={() => {
-              transcriptInteractionVersion.current += 1;
-            }}
-            onPointerDownCapture={() => {
-              transcriptInteractionVersion.current += 1;
-            }}
+            onKeyDownCapture={markInteraction}
+            onPointerDownCapture={markInteraction}
             onPointerMoveCapture={(event) => {
               if (event.buttons) {
-                transcriptInteractionVersion.current += 1;
+                markInteraction();
               }
             }}
-            onTouchMoveCapture={() => {
-              transcriptInteractionVersion.current += 1;
-            }}
-            onWheelCapture={() => {
-              transcriptInteractionVersion.current += 1;
-            }}
+            onTouchMoveCapture={markInteraction}
+            onWheelCapture={markInteraction}
           >
             <div
               className="message-transcript-layer"
@@ -486,49 +448,43 @@ export const SelectedChat = () => {
               aria-hidden={isSearching || undefined}
               style={{ visibility: isSearching ? "hidden" : "visible", pointerEvents: isSearching ? "none" : "auto" }}
             >
-              <Virtuoso
-                key={historyKey}
-                className="message-transcript-list"
-                computeItemKey={getTranscriptItemKey}
-                data={historyData}
-                firstItemIndex={historyFirstItemIndex}
-                initialTopMostItemIndex={historyInitialTopMostItemIndex}
-                itemContent={historyItemRenderer}
-                overscan={100}
-                increaseViewportBy={{ top: 300, bottom: 600 }}
-                ref={virtuoso}
-                scrollerRef={(element) => {
-                  historyScroller.current = element instanceof HTMLElement ? element : null;
-                }}
-                atBottomStateChange={(atBottom) => {
-                  isAtBottom.current = atBottom;
-                }}
-                atTopStateChange={(atTop) => {
-                  if (historyPaginationState.current.historyKey !== historyKey) {
-                    historyPaginationState.current = { atTop: false, historyKey, ready: false };
-                  }
-                  const paginationState = historyPaginationState.current;
-                  paginationState.atTop = atTop && historyCount > 0;
-                  if (paginationState.atTop && paginationState.ready) {
-                    void loadPreviousPage();
-                  }
-                }}
-                rangeChanged={({ startIndex, endIndex }) => {
-                  const initialTargetIndex = historyFirstItemIndex + historyInitialTargetIndex;
-                  const targetIsVisible = startIndex <= initialTargetIndex && endIndex >= initialTargetIndex;
-                  if (historyPaginationState.current.historyKey !== historyKey) {
-                    historyPaginationState.current = { atTop: false, historyKey, ready: targetIsVisible };
-                  } else if (targetIsVisible) {
-                    historyPaginationState.current.ready = true;
-                  }
-                  if (targetIsVisible && historyPaginationState.current.atTop) {
-                    void loadPreviousPage();
-                  }
-                }}
-                endReached={() => {
-                  void loadNextPage();
-                }}
-              />
+              {historyCount > 0 && (
+                <Virtuoso
+                  key={historyKey}
+                  className="message-transcript-list"
+                  computeItemKey={getTranscriptItemKey}
+                  data={historyData}
+                  firstItemIndex={historyFirstItemIndex}
+                  initialTopMostItemIndex={historyInitialTopMostItemIndex}
+                  itemContent={historyItemRenderer}
+                  overscan={100}
+                  increaseViewportBy={{ top: 300, bottom: 600 }}
+                  ref={virtuoso}
+                  scrollerRef={(element) => {
+                    historyScroller.current = element instanceof HTMLElement ? element : null;
+                  }}
+                  atBottomStateChange={(atBottom) => {
+                    isAtBottom.current = atBottom;
+                  }}
+                  atTopStateChange={(atTop) => {
+                    if (atTop && readyHistoryKey.current === historyKey) {
+                      void loadPage("older");
+                    }
+                  }}
+                  rangeChanged={({ startIndex, endIndex }) => {
+                    const initialTargetIndex = historyFirstItemIndex + historyInitialTargetIndex;
+                    if (startIndex <= initialTargetIndex && endIndex >= initialTargetIndex) {
+                      readyHistoryKey.current = historyKey;
+                    }
+                    if (startIndex === historyFirstItemIndex && readyHistoryKey.current === historyKey) {
+                      void loadPage("older");
+                    }
+                  }}
+                  endReached={() => {
+                    void loadPage("newer");
+                  }}
+                />
+              )}
               {!isHistoryLoading && !historyCount ? (
                 <div className="empty-transcript message-transcript-empty-overlay">{historyEmptyMessage}</div>
               ) : null}
@@ -542,7 +498,7 @@ export const SelectedChat = () => {
                     computeItemKey={getTranscriptItemKey}
                     data={searchData}
                     firstItemIndex={searchFirstItemIndex}
-                    initialTopMostItemIndex={{ align: "end", index: searchFirstItemIndex + searchCount - 1 }}
+                    initialTopMostItemIndex={{ align: "end", index: searchCount - 1 }}
                     itemContent={searchItemRenderer}
                     overscan={100}
                     increaseViewportBy={{ top: 300, bottom: 600 }}
@@ -558,7 +514,7 @@ export const SelectedChat = () => {
         </div>
         {detailsOpen ? (
           <ConversationDetails
-            chat={chat ?? undefined}
+            chat={chat}
             onAction={handleDetailsAction}
             onClose={() => setDetailsOpen(false)}
             showTimes={showTimes}
