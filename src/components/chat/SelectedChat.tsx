@@ -77,12 +77,12 @@ export const SelectedChat = () => {
       : effectiveHistoryOrigin || "latest";
   const historyKey = `chat:${chatId ?? "none"}:${historyOriginKey}`;
   const searchKey = `chat:${chatId ?? "none"}:search:${regexSearch ? "regex" : "literal"}:${filter?.trim() || ""}`;
-  const readyHistoryKey = useRef<string | null>(null);
+  const rangeStart = useRef<number | null>(null);
   const currentHistoryKey = useRef(historyKey);
 
   React.useLayoutEffect(() => {
     currentHistoryKey.current = historyKey;
-    readyHistoryKey.current = null;
+    rangeStart.current = null;
   }, [historyKey]);
 
   const chat = useChatById(chatId);
@@ -365,8 +365,7 @@ export const SelectedChat = () => {
 
   const loadPage = async (direction: "older" | "newer") => {
     const older = direction === "older";
-    // Virtuoso can emit the initial "at top" after it has already scrolled to
-    // the requested message. Only prepend at the actual top of the list.
+    // The rendered range includes overscan. Only prepend at the actual top.
     if (older && (!historyScroller.current || historyScroller.current.scrollTop > 1)) {
       return;
     }
@@ -467,16 +466,15 @@ export const SelectedChat = () => {
                     isAtBottom.current = atBottom;
                   }}
                   atTopStateChange={(atTop) => {
-                    if (atTop && readyHistoryKey.current === historyKey) {
+                    if (atTop && rangeStart.current === historyFirstItemIndex) {
                       void loadPage("older");
                     }
                   }}
-                  rangeChanged={({ startIndex, endIndex }) => {
-                    const initialTargetIndex = historyFirstItemIndex + historyInitialTargetIndex;
-                    if (startIndex <= initialTargetIndex && endIndex >= initialTargetIndex) {
-                      readyHistoryKey.current = historyKey;
-                    }
-                    if (startIndex === historyFirstItemIndex && readyHistoryKey.current === historyKey) {
+                  rangeChanged={({ startIndex }) => {
+                    // Virtuoso measures the target row at scrollTop 0 before its
+                    // initial scroll. Wait until the first row is actually in range.
+                    rangeStart.current = startIndex;
+                    if (startIndex === historyFirstItemIndex) {
                       void loadPage("older");
                     }
                   }}

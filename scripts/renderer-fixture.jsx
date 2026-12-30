@@ -618,20 +618,32 @@ async function checkTranscript(counts) {
   // In the app, the selected chat comes from the already-loaded conversation list.
   await flush(() => mount(client, <SendMessageBox />));
   await waitFor(() => client.getQueryData(["getChatList"]), "loaded aliases");
-  await flush(() => {
-    useMimessage.getState().setChatId(101);
-    mount(
-      client,
-      <div style={{ height: "100vh", display: "flex" }}>
-        <SelectedChat />
-      </div>,
-    );
-  });
   const row = (id) => document.querySelector('[data-message-id="' + id + '"]');
-  await waitFor(
-    () => row(200) && document.querySelector(".native-avatar-image")?.naturalWidth,
-    "latest message and thumbnail",
+  const scroller = () => document.querySelector(".message-transcript-list");
+  // Slow frames let the initial "at top" notification arrive while Virtuoso
+  // is measuring the last row, before it scrolls to the requested position.
+  const frame = window.requestAnimationFrame.bind(window);
+  try {
+    window.requestAnimationFrame = (callback) => frame(() => frame(() => frame(callback)));
+    await flush(() => {
+      useMimessage.getState().setChatId(101);
+      mount(
+        client,
+        <div style={{ height: "100vh", display: "flex" }}>
+          <SelectedChat />
+        </div>,
+      );
+    });
+    await waitFor(() => chatPages.length > 1 || (row(200) && scroller()?.scrollTop > 0), "scroll to latest message");
+  } finally {
+    window.requestAnimationFrame = frame;
+  }
+  check(
+    chatPages.length === 1 && String(chatPages[0].value) === "101,102",
+    "aliases request one shared page " + JSON.stringify(chatPages),
   );
+  check(row(200) && !row(1), "initial transcript opens at the latest message");
+  await waitFor(() => document.querySelector(".native-avatar-image")?.complete, "contact thumbnail");
   check(
     document.querySelector(".thread-contact-name")?.textContent === "Shared Contact",
     "case-insensitive contact matching survives IPC",
@@ -640,16 +652,10 @@ async function checkTranscript(counts) {
     document.querySelector(".native-avatar-image")?.naturalWidth === 1,
     "thumbnail bytes render without Node globals",
   );
-  check(
-    chatPages.length === 1 && String(chatPages[0].value) === "101,102",
-    "aliases request one shared page " + JSON.stringify(chatPages),
-  );
-  check(row(200) && !row(1), "initial transcript opens at the latest message");
   const loadedPages = () => client.getQueryData(["getMessagesPage", [101, 102], null]).pages;
   const latestPage = loadedPages()[0];
-  const scroller = document.querySelector(".message-transcript-list");
   await flush(() => {
-    scroller.scrollTop = 0;
+    scroller().scrollTop = 0;
   });
   await waitFor(() => chatPages.length >= 2 && row(101) && !row(1), "prepend preserves the first visible message");
   check(loadedPages()[1] === latestPage, "prepending history keeps the existing page object");
